@@ -25,12 +25,13 @@ pub enum Page {
     Monitor,
     Services,
     Docker,
+    Git,
     Settings,
 }
 
 impl Page {
     pub const NAV_MAIN: [Page; 5] = [Page::Dashboard, Page::Terminal, Page::Hosts, Page::Sftp, Page::Editor];
-    pub const NAV_TOOLS: [Page; 6] = [Page::Tunnels, Page::Snippets, Page::Keys, Page::Services, Page::Docker, Page::Monitor];
+    pub const NAV_TOOLS: [Page; 7] = [Page::Tunnels, Page::Snippets, Page::Keys, Page::Services, Page::Docker, Page::Monitor, Page::Git];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -45,6 +46,7 @@ impl Page {
             Page::Monitor => "系统监控",
             Page::Services => "服务管理",
             Page::Docker => "Docker 容器",
+            Page::Git => "Git 面板",
             Page::Settings => "设置",
         }
     }
@@ -60,7 +62,8 @@ impl Page {
             Page::Keys => "生成、导入与管理 SSH 密钥",
             Page::Monitor => "查看远端主机运行状态与进程管理",
             Page::Services => "查看并控制远端 systemd 服务",
-            Page::Docker => "查看并控制远端 Docker 容器",
+            Page::Docker => "查看并控制远端 Docker 容器、镜像、卷与网络",
+            Page::Git => "远端仓库状态、差异预览、提交、拉取与推送",
             Page::Settings => "外观、连接默认值与本地数据",
         }
     }
@@ -78,6 +81,7 @@ impl Page {
             Page::Monitor => ph::ACTIVITY,
             Page::Services => ph::LIST_CHECKS,
             Page::Docker => ph::SHIPPING_CONTAINER,
+            Page::Git => ph::GIT_BRANCH,
             Page::Settings => ph::GEAR,
         }
     }
@@ -94,6 +98,7 @@ impl Page {
             "monitor" | "metrics" => Some(Page::Monitor),
             "services" | "systemd" => Some(Page::Services),
             "docker" | "containers" => Some(Page::Docker),
+            "git" => Some(Page::Git),
             "settings" => Some(Page::Settings),
             _ => None,
         }
@@ -219,6 +224,7 @@ pub struct HostFormState {
     pub tags: String,
     pub note: String,
     pub color: String,
+    pub jump_host_id: String,
     pub show_password: bool,
     pub show_passphrase: bool,
     pub error: Option<String>,
@@ -255,6 +261,7 @@ pub struct KeyGenState {
     pub name: String,
     pub comment: String,
     pub passphrase: String,
+    pub algorithm: String,
     pub show_passphrase: bool,
     pub error: Option<String>,
 }
@@ -389,6 +396,54 @@ pub enum Modal {
         path: String,
         error: Option<String>,
     },
+    ImportPpk {
+        path: String,
+        error: Option<String>,
+    },
+    DeployKey {
+        key_name: String,
+        public_key: String,
+        session_id: Option<u64>,
+        error: Option<String>,
+    },
+    KnownHostsImport {
+        path: String,
+        error: Option<String>,
+    },
+    KnownHostsExport {
+        path: String,
+        error: Option<String>,
+    },
+    SftpChmod {
+        mode: String,
+        recursive: bool,
+        error: Option<String>,
+    },
+    SftpUploadDir {
+        local_dir: String,
+        error: Option<String>,
+    },
+    SftpArchive {
+        name: String,
+        error: Option<String>,
+    },
+    SftpPreview {
+        name: String,
+        path: String,
+        texture: Option<egui::TextureHandle>,
+        error: Option<String>,
+    },
+    DockerExec {
+        container_id: String,
+        container_name: String,
+        command: String,
+        error: Option<String>,
+    },
+    KillPid {
+        pid: String,
+        signal: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -418,6 +473,7 @@ pub struct SftpState {
     pub focus_search_once: bool,
     /// 文件管理右侧是否显示内嵌远端编辑器（否则显示传输队列）
     pub editor_open: bool,
+    pub pending_preview: Option<(String, String)>,
 }
 
 pub struct MonitorState {
@@ -433,6 +489,12 @@ pub struct MonitorState {
     pub inflight: bool,
     pub error: Option<String>,
     pub force_refresh: bool,
+    pub prev_nets: HashMap<String, (u64, u64, Instant)>,
+    pub proc_search: String,
+    pub proc_sort: u8,
+    pub alert_cpu: f32,
+    pub alert_mem: f32,
+    pub alert_disk: f32,
 }
 
 impl Default for MonitorState {
@@ -450,6 +512,12 @@ impl Default for MonitorState {
             inflight: false,
             error: None,
             force_refresh: false,
+            prev_nets: HashMap::new(),
+            proc_search: String::new(),
+            proc_sort: 0,
+            alert_cpu: 85.0,
+            alert_mem: 90.0,
+            alert_disk: 90.0,
         }
     }
 }
@@ -515,6 +583,7 @@ pub struct App {
     pub sftp: SftpState,
     pub services: ServicesState,
     pub docker: DockerState,
+    pub git: crate::pages::git::GitState,
     pub log_req_seq: u64,
     pub editor: crate::editor::EditorState,
     pub transfers: Vec<TransferItem>,
@@ -534,6 +603,12 @@ pub struct App {
     pub snippet_search: String,
     pub snippet_category: String,
     pub focus_terminal_once: bool,
+    pub term_split: bool,
+    pub term_split_dir: u8,
+    pub term_secondary: Option<u64>,
+    pub term_search_open: bool,
+    pub term_search_query: String,
+    pub term_search_idx: usize,
     pub demo_shell_once: bool,
     pub last_titlebar_click: Option<Instant>,
     pub known_hosts: BTreeMap<String, String>,
@@ -580,6 +655,7 @@ impl App {
             sftp: SftpState::default(),
             services: ServicesState::default(),
             docker: DockerState::default(),
+            git: Default::default(),
             log_req_seq: 1,
             editor,
             transfers: Vec::new(),
@@ -599,6 +675,12 @@ impl App {
             snippet_search: String::new(),
             snippet_category: "全部".into(),
             focus_terminal_once: false,
+            term_split: false,
+            term_split_dir: 0,
+            term_secondary: None,
+            term_search_open: false,
+            term_search_query: String::new(),
+            term_search_idx: 0,
             demo_shell_once: false,
             last_titlebar_click: None,
             known_hosts,
@@ -997,7 +1079,45 @@ impl App {
         self.start_ssh_session(host, secret, switch_page);
     }
 
+    /// 沿 jump_host_id 递归解析跳板链，返回从最近本机到最靠近目标主机的顺序。
+    pub fn jump_chain_for(&self, host: &HostProfile) -> Result<Vec<HostProfile>, String> {
+        let mut chain: Vec<HostProfile> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        if !host.id.is_empty() {
+            seen.insert(host.id.clone());
+        }
+        let mut cur = host.jump_host_id.trim().to_string();
+        while !cur.is_empty() {
+            if !seen.insert(cur.clone()) {
+                return Err(format!("跳板机配置存在循环引用（{}），请检查主机「{}」的跳板设置", cur, host.name));
+            }
+            let Some(j) = self.data.host_by_id(&cur).cloned() else {
+                return Err(format!("主机「{}」配置的跳板机已不存在，请重新编辑该主机的跳板设置", host.name));
+            };
+            if Self::secret_required(&j) {
+                let saved = match j.auth {
+                    AuthMethod::Password => j.password.as_ref().map(|v| !v.is_empty()).unwrap_or(false),
+                    AuthMethod::PrivateKey => j.passphrase.as_ref().map(|v| !v.is_empty()).unwrap_or(false),
+                };
+                if !saved {
+                    return Err(format!("跳板机「{}」的登录凭据未保存，无法自动通过它建立连接。请先连接一次并勾选保存凭据，或编辑跳板机保存密码/私钥口令。", j.name));
+                }
+            }
+            chain.push(j.clone());
+            cur = j.jump_host_id.trim().to_string();
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
     pub fn start_ssh_session(&mut self, host: HostProfile, secret: Option<String>, switch_page: bool) {
+        let jump_chain = match self.jump_chain_for(&host) {
+            Ok(c) => c,
+            Err(e) => {
+                self.toast(NoticeKind::Error, e);
+                return;
+            }
+        };
         let id = self.next_session_id;
         self.next_session_id += 1;
         let profile = host.clone();
@@ -1006,6 +1126,7 @@ impl App {
             self.rt.handle(),
             id,
             host.clone(),
+            jump_chain,
             secret,
             self.store.known_hosts_file.clone(),
             cols,
@@ -1046,11 +1167,23 @@ impl App {
     }
 
     pub fn restart_ssh_session(&mut self, session_id: u64, host: HostProfile, secret: Option<String>) {
+        let jump_chain = match self.jump_chain_for(&host) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.status = SessionStatus::Error;
+                    s.error = Some(e.clone());
+                }
+                self.toast(NoticeKind::Error, e);
+                return;
+            }
+        };
         let (cols, rows) = (118u32, 28u32);
         let (tx, shared) = ssh::spawn_ssh_session(
             self.rt.handle(),
             session_id,
             host.clone(),
+            jump_chain,
             secret,
             self.store.known_hosts_file.clone(),
             cols,
@@ -1542,6 +1675,18 @@ impl App {
     }
 
     pub fn launch_tunnel(&mut self, rule: TunnelRule, host: HostProfile, secret: Option<String>) {
+        let jump_chain = match self.jump_chain_for(&host) {
+            Ok(c) => c,
+            Err(e) => {
+                self.tunnel_runtime.insert(rule.id.clone(), TunnelRuntime {
+                    state: TunnelState::Error,
+                    error: Some(e.clone()),
+                    ..Default::default()
+                });
+                self.toast(NoticeKind::Error, e);
+                return;
+            }
+        };
         if let Some(old) = self.tunnel_ctl.remove(&rule.id) {
             let _ = old.stop_tx.send(true);
         }
@@ -1554,6 +1699,7 @@ impl App {
             self.rt.handle(),
             rule,
             host,
+            jump_chain,
             secret,
             self.store.known_hosts_file.clone(),
             self.events_tx.clone(),
@@ -1882,7 +2028,18 @@ impl App {
                 }
                 match &item.state {
                     TransferState::Done => {
-                        self.toast(NoticeKind::Success, format!("{}完成：{}", item.direction, item.name));
+                        let mut opened_preview = false;
+                        if let Some((pname, ppath)) = self.sftp.pending_preview.clone() {
+                            if item.direction == "下载" && item.name == pname {
+                                crate::pages::git::open_local_with_default_app(&ppath);
+                                self.sftp.pending_preview = None;
+                                opened_preview = true;
+                                self.toast(NoticeKind::Success, format!("已用系统默认程序打开预览：{pname}"));
+                            }
+                        }
+                        if !opened_preview {
+                            self.toast(NoticeKind::Success, format!("{}完成：{}", item.direction, item.name));
+                        }
                         if self.sftp.session_id == Some(item.session_id) {
                             self.sftp_refresh_current();
                         }
@@ -1906,6 +2063,19 @@ impl App {
                     stats.tx_rate = tx.max(0.0);
                 }
                 self.monitor.prev_net = Some((stats.net_rx, stats.net_tx, now));
+                // 每个网卡接口的即时速率
+                for iface in &mut stats.nets {
+                    if let Some((prx, ptx, ptime)) = self.monitor.prev_nets.get(&iface.name).copied() {
+                        let dt = now.duration_since(ptime).as_secs_f64().max(0.2);
+                        iface.rx_rate = iface.rx.saturating_sub(prx) as f64 / dt;
+                        iface.tx_rate = iface.tx.saturating_sub(ptx) as f64 / dt;
+                    }
+                }
+                let mut next_prev = HashMap::new();
+                for iface in &stats.nets {
+                    next_prev.insert(iface.name.clone(), (iface.rx, iface.tx, now));
+                }
+                self.monitor.prev_nets = next_prev;
                 self.monitor.cpu_history.push_back(stats.cpu_percent);
                 self.monitor.rx_history.push_back(stats.rx_rate);
                 self.monitor.tx_history.push_back(stats.tx_rate);
@@ -1972,6 +2142,8 @@ impl App {
                             self.services.loaded = false;
                             self.services.error = None;
                             self.services.loading = false;
+                            self.services.timers_loaded = false;
+                            self.services.timers_loading = false;
                         }
                     }
                     "docker" => {
@@ -1980,6 +2152,8 @@ impl App {
                             self.docker.loaded = false;
                             self.docker.error = None;
                             self.docker.loading = false;
+                            self.docker.resources_loaded = false;
+                            self.docker.resources_loading = false;
                         }
                     }
                     "process" => {
@@ -1987,6 +2161,24 @@ impl App {
                             self.monitor.force_refresh = true;
                         }
                     }
+                    "sftp" => {
+                        if self.sftp.session_id == Some(session_id) {
+                            self.sftp.op_pending = None;
+                            self.sftp_refresh_current();
+                        }
+                    }
+                    "git" => {
+                        if self.git.session_id == Some(session_id) {
+                            self.git.pending = None;
+                            self.git.snapshot = None;
+                            self.git.loading = false;
+                            self.git.force_refresh = true;
+                            if self.page == Page::Git {
+                                self.sync_git();
+                            }
+                        }
+                    }
+                    "key" => {}
                     _ => {}
                 }
                 if let Some(e) = error {
@@ -2058,6 +2250,76 @@ impl App {
                     rt.total_conns = total_conns;
                     rt.bytes_up = bytes_up;
                     rt.bytes_down = bytes_down;
+                }
+            }
+            AppEvent::SftpPreview { request_id, session_id: _, path, name, data, error } => {
+                let _ = request_id;
+                if let Some(err) = error {
+                    self.modal = Some(Modal::SftpPreview { name, path, texture: None, error: Some(err) });
+                } else if let Some(bytes) = data {
+                    match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            let tex = self.ctx.load_texture(format!("sftp_preview_{name}"), color_image, egui::TextureOptions::LINEAR);
+                            self.modal = Some(Modal::SftpPreview { name, path, texture: Some(tex), error: None });
+                        }
+                        Err(e) => {
+                            self.modal = Some(Modal::SftpPreview { name, path, texture: None, error: Some(format!("无法解码图片预览：{e}")) });
+                        }
+                    }
+                }
+            }
+            AppEvent::TimersData { session_id, timers, error } => {
+                if self.services.session_id == Some(session_id) {
+                    self.services.timers_loading = false;
+                    self.services.timers_loaded = error.is_none();
+                    self.services.timers_error = error;
+                    self.services.timers = timers;
+                }
+            }
+            AppEvent::DockerResourcesData { session_id, images, volumes, networks, error } => {
+                if self.docker.session_id == Some(session_id) {
+                    self.docker.resources_loading = false;
+                    self.docker.resources_loaded = true;
+                    if let Some(e) = error {
+                        self.docker.error = Some(e);
+                    }
+                    self.docker.images = images;
+                    self.docker.volumes = volumes;
+                    self.docker.networks = networks;
+                }
+            }
+            AppEvent::GitData { session_id, data } => {
+                if self.git.session_id == Some(session_id) {
+                    self.git.loading = false;
+                    match data {
+                        Ok(snap) => {
+                            if let Some(sel) = &self.git.selected_file {
+                                let still = snap.files.iter().any(|f| &f.path == sel);
+                                if !still {
+                                    self.git.selected_file = None;
+                                    self.git.diff_path = None;
+                                    self.git.diff_content = None;
+                                }
+                            }
+                            self.git.snapshot = Some(snap);
+                            self.git.error = None;
+                        }
+                        Err(e) => {
+                            self.git.snapshot = None;
+                            self.git.error = Some(e);
+                        }
+                    }
+                }
+            }
+            AppEvent::GitDiffData { request_id, session_id, path, content, error } => {
+                if self.git.session_id == Some(session_id) && self.git.diff_req == Some(request_id) {
+                    self.git.diff_loading = false;
+                    self.git.diff_path = Some(path);
+                    self.git.diff_content = content;
+                    self.git.diff_error = error;
                 }
             }
             AppEvent::HostCheckDone { host_id, result } => {
@@ -2173,6 +2435,8 @@ impl eframe::App for App {
                         .filter(|t| t.remote.as_ref().map(|r| r.session_id == sid).unwrap_or(false))
                         .map(|t| t.id)
                 });
+                let reopen_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T));
+                let goto = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G));
                 if self.sftp.editor_open && active_remote.is_some() {
                     if save {
                         self.save_active_editor_tab();
@@ -2181,6 +2445,13 @@ impl eframe::App for App {
                         self.editor.find_open = true;
                         self.editor.focus_find_once = true;
                     }
+                    if reopen_tab {
+                        self.editor.reopen_closed_tab();
+                    }
+                    if goto {
+                        self.editor.goto_open = true;
+                        self.editor.focus_goto_once = true;
+                    }
                 }
             }
             // 代码编辑器快捷键：Ctrl+S 保存、Ctrl+F 查找替换、Ctrl+Shift+S 另存为
@@ -2188,6 +2459,21 @@ impl eframe::App for App {
                 let save = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
                 let save_as = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S));
                 let find = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+                let goto = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G));
+                let reopen_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T));
+                let project_search = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F));
+                if reopen_tab {
+                    if let Some(name) = self.editor.reopen_closed_tab() {
+                        self.toast(NoticeKind::Info, format!("已重新打开标签「{name}」"));
+                    }
+                }
+                if goto {
+                    self.editor.goto_open = true;
+                    self.editor.focus_goto_once = true;
+                }
+                if project_search {
+                    self.editor.project_search_open = true;
+                }
                 if save_as {
                     if let Some(tab) = self.editor.active_tab() {
                         if tab.remote.is_some() {
@@ -2264,6 +2550,7 @@ impl eframe::App for App {
                                         Page::Monitor => self.page_monitor(ui),
                                         Page::Services => self.page_services(ui),
                                         Page::Docker => self.page_docker(ui),
+                                        Page::Git => self.page_git(ui),
                                         Page::Settings => self.page_settings(ui),
                                     }
                                 });

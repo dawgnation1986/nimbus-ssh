@@ -28,6 +28,7 @@ pub fn new_host_form(data: &AppData, edit: Option<&HostProfile>) -> HostFormStat
             tags: h.tags.join(", "),
             note: h.note.clone(),
             color: h.color.clone(),
+            jump_host_id: h.jump_host_id.clone(),
             show_password: false,
             show_passphrase: false,
             error: None,
@@ -48,6 +49,7 @@ pub fn new_host_form(data: &AppData, edit: Option<&HostProfile>) -> HostFormStat
             tags: String::new(),
             note: String::new(),
             color: "blue".into(),
+            jump_host_id: String::new(),
             show_password: false,
             show_passphrase: false,
             error: None,
@@ -116,6 +118,7 @@ pub fn new_keygen_state() -> KeyGenState {
         name: String::new(),
         comment: String::new(),
         passphrase: String::new(),
+        algorithm: "ed25519".into(),
         show_passphrase: false,
         error: None,
     }
@@ -354,6 +357,34 @@ impl App {
                                 }
                             }
                         }
+                        // 跳板机（ProxyJump）
+                        field_block(ui, "跳板机（ProxyJump）", false, |ui| {
+                            let candidates: Vec<HostProfile> = self
+                                .data
+                                .hosts
+                                .iter()
+                                .filter(|h| form.editing_id.as_deref() != Some(h.id.as_str()))
+                                .cloned()
+                                .collect();
+                            let selected = if form.jump_host_id.trim().is_empty() {
+                                "不使用跳板机（直连）".to_string()
+                            } else {
+                                candidates.iter().find(|h| h.id == form.jump_host_id).map(|h| format!("{} · {}（{}）", h.name, h.endpoint(), if h.jump_host_id.is_empty() { "直连" } else { "本身也经由跳板" })).unwrap_or_else(|| "跳板机已不存在，请重新选择".into())
+                            };
+                            egui::ComboBox::from_id_salt("host_jump_combo")
+                                .selected_text(egui::RichText::new(selected).font(font_regular(12.5)).color(if form.jump_host_id.is_empty() { TEXT_3 } else { TEXT }))
+                                .width(w)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_value(&mut form.jump_host_id, String::new(), "不使用跳板机（直连）").clicked() {
+                                        form.jump_host_id.clear();
+                                    }
+                                    for h in &candidates {
+                                        let label = format!("{} · {}（{}）", h.name, h.endpoint(), if h.jump_host_id.is_empty() { "直连" } else { "经由其他跳板" });
+                                        ui.selectable_value(&mut form.jump_host_id, h.id.clone(), label);
+                                    }
+                                });
+                            widgets::text(ui, "选择后先登录跳板机，再从跳板机转发到这台主机；支持多级跳板，但每台跳板机的登录凭据需已保存。", 11.2, TEXT_4);
+                        });
                         // 标签 + 备注
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
@@ -417,6 +448,7 @@ impl App {
                         detail_row(ui, "主机名称", &host.name, false);
                         detail_row(ui, "所属分组", &host.group, false);
                         detail_row(ui, "连接地址", &host.endpoint(), true);
+                        detail_row(ui, "跳板机", &self.data.host_by_id(&host.jump_host_id).map(|j| format!("{} · {}", j.name, j.endpoint())).unwrap_or_else(|| "直连（未配置跳板机）".into()), false);
                         detail_row(ui, "登录用户", &host.username, true);
                         detail_row(ui, "认证方式", &format!("{} · {}", auth_text, if secret_saved { "已保存凭据" } else { "未保存密码 / 口令" }), false);
                         detail_row(ui, "标签", &tags_text, false);
@@ -675,9 +707,12 @@ impl App {
                         field_block(ui, "转发类型", false, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
-                                let cw = (w - 12.0) / 2.0;
-                                if widgets::radio_card(ui, form.kind == TunnelKind::Local, "本地转发  -L", "把远端服务映射到本地端口", ph::ARROW_RIGHT, cw, 58.0).clicked() {
+                                let cw = (w - 24.0) / 3.0;
+                                if widgets::radio_card(ui, form.kind == TunnelKind::Local, "本地转发  -L", "远端服务映射到本地", ph::ARROW_RIGHT, cw, 58.0).clicked() {
                                     form.kind = TunnelKind::Local;
+                                }
+                                if widgets::radio_card(ui, form.kind == TunnelKind::Remote, "远程转发  -R", "本地服务暴露到远端", ph::ARROW_LEFT, cw, 58.0).clicked() {
+                                    form.kind = TunnelKind::Remote;
                                 }
                                 if widgets::radio_card(ui, form.kind == TunnelKind::Dynamic, "动态代理  -D", "开启本地 SOCKS5 代理", ph::GLOBE, cw, 58.0).clicked() {
                                     form.kind = TunnelKind::Dynamic;
@@ -688,25 +723,28 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             let port_w = 128.0;
                             let bind_w = w - port_w - 12.0;
-                            field_block(ui, "本地监听地址", true, |ui| {
+                            field_block(ui, if form.kind == TunnelKind::Remote { "远端监听地址（SSH 服务器侧）" } else { "本地监听地址" }, true, |ui| {
                                 widgets::input(ui, "tun_bind", &mut form.bind_addr, "127.0.0.1", bind_w, 38.0, Some(ph::DESKTOP));
                             });
-                            field_block(ui, "本地端口", true, |ui| {
-                                widgets::input(ui, "tun_lport", &mut form.local_port, "13306", port_w, 38.0, None);
+                            field_block(ui, if form.kind == TunnelKind::Remote { "远端监听端口" } else { "本地端口" }, true, |ui| {
+                                widgets::input(ui, "tun_lport", &mut form.local_port, if form.kind == TunnelKind::Remote { "8080" } else { "13306" }, port_w, 38.0, None);
                             });
                         });
-                        if form.kind == TunnelKind::Local {
+                        if form.kind == TunnelKind::Local || form.kind == TunnelKind::Remote {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
                                 let port_w = 128.0;
                                 let host_w = w - port_w - 12.0;
-                                field_block(ui, "远端目标主机", true, |ui| {
-                                    widgets::input(ui, "tun_rhost", &mut form.remote_host, "例如 127.0.0.1 或 10.10.2.10", host_w, 38.0, Some(ph::HARD_DRIVES));
+                                field_block(ui, if form.kind == TunnelKind::Remote { "本地目标主机" } else { "远端目标主机" }, true, |ui| {
+                                    widgets::input(ui, "tun_rhost", &mut form.remote_host, if form.kind == TunnelKind::Remote { "本地服务地址，例如 127.0.0.1" } else { "例如 127.0.0.1 或 10.10.2.10" }, host_w, 38.0, Some(ph::HARD_DRIVES));
                                 });
-                                field_block(ui, "远端端口", true, |ui| {
-                                    widgets::input(ui, "tun_rport", &mut form.remote_port, "3306", port_w, 38.0, None);
+                                field_block(ui, if form.kind == TunnelKind::Remote { "本地目标端口" } else { "远端端口" }, true, |ui| {
+                                    widgets::input(ui, "tun_rport", &mut form.remote_port, if form.kind == TunnelKind::Remote { "3000" } else { "3306" }, port_w, 38.0, None);
                                 });
                             });
+                            if form.kind == TunnelKind::Remote {
+                                info_banner(ui, ph::ARROW_LEFT, "远程转发 -R：在 SSH 服务器上监听端口，把访问该端口的连接经由隧道转发到你本机运行的服务。需远端 sshd 允许 AllowTcpForwarding。");
+                            }
                         } else {
                             info_banner(ui, ph::GLOBE, "SOCKS5 代理无需填写远端目标：本地应用连接后，由客户端在 SSH 主机侧动态解析并转发。");
                         }
@@ -804,7 +842,7 @@ impl App {
                 let mut close = false;
                 let mut submit = false;
                 modal_shell(ctx, 528.0, |ui| {
-                    close = modal_header(ui, ph::KEY, BLUE, BLUE_SOFT, "生成 SSH 密钥", "创建一对新的 Ed25519 密钥，用于公钥认证");
+                    close = modal_header(ui, ph::KEY, BLUE, BLUE_SOFT, "生成 SSH 密钥", "选择算法并创建一对新的 SSH 密钥，用于公钥认证");
                     egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 12.0;
                         let w = ui.available_width();
@@ -813,6 +851,24 @@ impl App {
                         }
                         field_block(ui, "密钥名称", true, |ui| {
                             widgets::input(ui, "kg_name", &mut form.name, "例如：nimbus_deploy（保存到应用密钥库 keys/）", w, 38.0, None);
+                        });
+                        field_block(ui, "密钥算法", true, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (val, label) in [
+                                    ("ed25519", "Ed25519"),
+                                    ("ecdsa-p256", "ECDSA P-256"),
+                                    ("ecdsa-p384", "ECDSA P-384"),
+                                    ("ecdsa-p521", "ECDSA P-521"),
+                                    ("rsa-3072", "RSA 3072"),
+                                    ("rsa-4096", "RSA 4096"),
+                                ] {
+                                    if widgets::chip(ui, label, form.algorithm == val).clicked() {
+                                        form.algorithm = val.to_string();
+                                    }
+                                }
+                            });
+                            widgets::text(ui, "Ed25519 生成最快且推荐；RSA 4096 生成需要数秒，期间界面可能短暂停顿。", 11.2, TEXT_4);
                         });
                         field_block(ui, "注释（Comment）", false, |ui| {
                             widgets::input(ui, "kg_comment", &mut form.comment, "例如：deploy@nimbus · 留空则默认与名称一致", w, 38.0, None);
@@ -889,6 +945,7 @@ impl App {
             Modal::KeyDetail(info) => {
                 let mut close = false;
                 let mut copy = false;
+                let mut deploy = false;
                 let _pub_key = info.public_key.clone().unwrap_or_default();
                 modal_shell(ctx, 600.0, |ui| {
                     close = modal_header(ui, ph::KEY, BLUE, BLUE_SOFT, &info.name, &format!("{} 密钥 · {}", info.algorithm, if info.encrypted { "已加密" } else { "未加密" }));
@@ -924,6 +981,9 @@ impl App {
                         if widgets::btn(ui, "复制公钥", Some(ph::COPY), BtnKind::Primary, BtnSize::Md, info.public_key.is_some()).clicked() {
                             copy = true;
                         }
+                        if widgets::btn(ui, "部署到远端", Some(ph::UPLOAD_SIMPLE), BtnKind::Secondary, BtnSize::Md, info.public_key.is_some()).clicked() {
+                            deploy = true;
+                        }
                         if widgets::btn(ui, "关闭", None, BtnKind::Secondary, BtnSize::Md, true).clicked() {
                             close = true;
                         }
@@ -934,7 +994,15 @@ impl App {
                         self.copy(pk, "公钥");
                     }
                 }
-                if close {
+                if deploy {
+                    let sid = self.active_connected_ssh();
+                    self.modal = Some(Modal::DeployKey {
+                        key_name: info.name.clone(),
+                        public_key: info.public_key.clone().unwrap_or_default(),
+                        session_id: sid,
+                        error: None,
+                    });
+                } else if close {
                     self.modal = None;
                 } else {
                     self.modal = Some(Modal::KeyDetail(info));
@@ -1719,6 +1787,471 @@ impl App {
                     self.modal = Some(Modal::ImportConfig { path, error });
                 }
             }
+            Modal::ImportPpk { mut path, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                modal_shell(ctx, 540.0, |ui| {
+                    close = modal_header(ui, ph::DOWNLOAD_SIMPLE, BLUE, BLUE_SOFT, "导入 PuTTY .ppk 密钥", "把 PuTTY / WinSCP 使用的 PPK 私钥转换为 OpenSSH 格式并保存到密钥库");
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        let w = ui.available_width();
+                        field_block(ui, "PPK 文件路径", true, |ui| {
+                            widgets::input(ui, "ppk_path", &mut path, "例如 C:\\Users\\you\\Documents\\mykey.ppk 或 ~/key.ppk", w, 38.0, Some(ph::FILE));
+                        });
+                        info_banner(ui, ph::INFO, "支持未加密的 PuTTY PPK v2 / v3（ssh-ed25519 与 ssh-rsa）。带口令的加密 PPK 请先在 PuTTYgen 中移除口令后再导入。");
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "转换并导入", Some(ph::CHECK), BtnKind::Primary, BtnSize::Md, true).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    if path.trim().is_empty() {
+                        error = Some("请输入 PPK 文件路径".into());
+                        self.modal = Some(Modal::ImportPpk { path, error });
+                    } else {
+                        match keys::import_ppk(&self.store.keys_dir, path.trim()) {
+                            Ok(info) => {
+                                self.refresh_keys();
+                                self.add_activity("key", "导入 PuTTY PPK 密钥", &format!("{} · {}", info.name, info.algorithm));
+                                self.save();
+                                self.toast(NoticeKind::Success, format!("已从 PPK 导入密钥「{}」", info.name));
+                                self.modal = Some(Modal::KeyDetail(info));
+                            }
+                            Err(e) => {
+                                self.modal = Some(Modal::ImportPpk { path, error: Some(e) });
+                            }
+                        }
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::ImportPpk { path, error });
+                }
+            }
+            Modal::DeployKey { key_name, public_key, mut session_id, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                let ssh_sessions: Vec<(u64, String)> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.kind == SessionKind::Ssh && s.is_connected())
+                    .map(|s| (s.id, format!("{} · {}", s.title, s.subtitle)))
+                    .collect();
+                modal_shell(ctx, 560.0, |ui| {
+                    close = modal_header(ui, ph::UPLOAD_SIMPLE, BLUE, BLUE_SOFT, "部署公钥到远端", &format!("将「{key_name}」追加到远端 ~/.ssh/authorized_keys，并自动修复目录与文件权限"));
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        let w = ui.available_width();
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        field_block(ui, "目标主机（需已连接 SSH 会话）", true, |ui| {
+                            let cur = session_id
+                                .and_then(|id| ssh_sessions.iter().find(|(sid, _)| *sid == id).map(|(_, l)| l.clone()))
+                                .unwrap_or_else(|| if ssh_sessions.is_empty() { "暂无已连接的 SSH 会话".into() } else { "选择已连接的 SSH 会话".into() });
+                            egui::ComboBox::from_id_salt("deploy_key_session")
+                                .selected_text(egui::RichText::new(cur).font(font_regular(12.5)).color(TEXT))
+                                .width(w)
+                                .show_ui(ui, |ui| {
+                                    for (sid, label) in &ssh_sessions {
+                                        ui.selectable_value(&mut session_id, Some(*sid), label);
+                                    }
+                                });
+                        });
+                        field_block(ui, "公钥内容", false, |ui| {
+                            let mut pk = public_key.clone();
+                            widgets::code_area(ui, "deploy_key_pub", &mut pk, "", w, 76.0, true);
+                        });
+                        if ssh_sessions.is_empty() {
+                            widgets::text_wrap(ui, "请先在终端页面连接一台 SSH 主机，再回到密钥管理部署公钥。部署使用当前已登录的 SSH 会话，不会再次询问密码。", 12.0, TEXT_3);
+                        } else {
+                            info_banner(ui, ph::SHIELD_CHECK, "部署命令会幂等写入：若 authorized_keys 已包含同一公钥则不会重复追加。");
+                        }
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "部署公钥", Some(ph::UPLOAD_SIMPLE), BtnKind::Primary, BtnSize::Md, session_id.is_some()).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let handle = session_id.and_then(|sid| {
+                        self.sessions.iter().find(|s| s.id == sid && s.is_connected()).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle())
+                    });
+                    match (session_id, handle) {
+                        (Some(sid), Some(h)) if !public_key.trim().is_empty() => {
+                            ssh::deploy_public_key(&self.rt.handle(), h, sid, key_name.clone(), public_key.clone(), self.events_tx.clone(), self.ctx.clone());
+                            self.modal = None;
+                        }
+                        (_, None) => {
+                            error = Some("所选 SSH 会话当前不可用，请确认连接仍然有效".into());
+                            self.modal = Some(Modal::DeployKey { key_name, public_key, session_id, error });
+                        }
+                        _ => {
+                            error = Some("该密钥没有可用的公钥内容".into());
+                            self.modal = Some(Modal::DeployKey { key_name, public_key, session_id, error });
+                        }
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::DeployKey { key_name, public_key, session_id, error });
+                }
+            }
+            Modal::KnownHostsImport { mut path, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                modal_shell(ctx, 540.0, |ui| {
+                    close = modal_header(ui, ph::SHIELD_CHECK, BLUE, BLUE_SOFT, "导入 known_hosts", "从 OpenSSH known_hosts 文件导入主机指纹，用于连接时校验服务器身份");
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        let w = ui.available_width();
+                        field_block(ui, "known_hosts 文件路径", true, |ui| {
+                            widgets::input(ui, "kh_path", &mut path, "例如 ~/.ssh/known_hosts", w, 38.0, Some(ph::FILE));
+                        });
+                        info_banner(ui, ph::INFO, "支持 OpenSSH known_hosts 标准格式（含 [host]:port 与 SHA256 指纹）。已哈希主机名（|1|...）与证书条目会被跳过并计数。");
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "导入", Some(ph::CHECK), BtnKind::Primary, BtnSize::Md, true).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let keys_json = self.store.known_hosts_file.with_file_name("known_hosts_keys.json");
+                    match keys::import_known_hosts_file(&self.store.known_hosts_file, &keys_json, path.trim()) {
+                        Ok((n, skipped)) => {
+                            self.refresh_known_hosts();
+                            self.modal = None;
+                            self.toast(NoticeKind::Success, format!("已导入 {n} 条 known_hosts 记录{}", if skipped > 0 { format!("，跳过 {skipped} 条不支持或已哈希的记录") } else { String::new() }));
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            self.modal = Some(Modal::KnownHostsImport { path, error });
+                        }
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::KnownHostsImport { path, error });
+                }
+            }
+            Modal::KnownHostsExport { mut path, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                let default_path = self.store.known_hosts_file.with_file_name("known_hosts_export").to_string_lossy().to_string();
+                modal_shell(ctx, 540.0, |ui| {
+                    close = modal_header(ui, ph::EXPORT, BLUE, BLUE_SOFT, "导出 known_hosts", "把 Nimbus 记录的服务器指纹导出为 OpenSSH known_hosts 格式");
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        let w = ui.available_width();
+                        if path.is_empty() { path = default_path.clone(); }
+                        field_block(ui, "导出文件路径", true, |ui| {
+                            widgets::input(ui, "kh_export_path", &mut path, &default_path, w, 38.0, Some(ph::FILE));
+                        });
+                        widgets::text(ui, "新版本连接过的主机已缓存服务端公钥，可导出完整 OpenSSH 记录；仅有指纹的旧记录会以注释行导出。", 11.5, TEXT_4);
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "导出", Some(ph::CHECK), BtnKind::Primary, BtnSize::Md, true).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let keys_json = self.store.known_hosts_file.with_file_name("known_hosts_keys.json");
+                    match keys::export_known_hosts_file(&self.store.known_hosts_file, &keys_json, path.trim()) {
+                        Ok(n) => {
+                            self.modal = None;
+                            self.toast(NoticeKind::Success, format!("已导出 {n} 条主机记录到 {}", path.trim()));
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            self.modal = Some(Modal::KnownHostsExport { path, error });
+                        }
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::KnownHostsExport { path, error });
+                }
+            }
+            Modal::SftpChmod { mut mode, mut recursive, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                let targets: Vec<String> = if !self.sftp.checked.is_empty() {
+                    self.sftp.checked.clone()
+                } else if let Some(sel) = &self.sftp.selected {
+                    vec![sel.clone()]
+                } else {
+                    Vec::new()
+                };
+                modal_shell(ctx, 480.0, |ui| {
+                    close = modal_header(ui, ph::LOCK_KEY, BLUE, BLUE_SOFT, "批量修改权限", &format!("将对 {} 个已勾选（或当前选中）的远端项目执行 chmod", targets.len()));
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        let w = ui.available_width();
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        ui.horizontal(|ui| {
+                            widgets::text(ui, "权限模式", 12.2, TEXT_2);
+                            widgets::input(ui, "chmod_mode", &mut mode, "例如 644、755、600", 160.0, 36.0, None);
+                            widgets::text(ui, "八进制 rwx，例如 755 = rwxr-xr-x", 11.5, TEXT_3);
+                        });
+                        if widgets::checkbox(ui, recursive, "递归应用到目录下的所有子项").clicked() {
+                            recursive = !recursive;
+                        }
+                        if targets.is_empty() {
+                            error_banner(ui, "请先在文件列表中勾选文件或文件夹，或单击选中一项");
+                        } else {
+                            let preview: Vec<String> = targets.iter().take(6).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect();
+                            widgets::text_wrap(ui, format!("目标：{}{}", preview.join("、"), if targets.len() > 6 { format!(" 等共 {} 项", targets.len()) } else { String::new() }), 12.0, TEXT_3);
+                        }
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "应用权限", Some(ph::CHECK), BtnKind::Primary, BtnSize::Md, !targets.is_empty()).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let m = mode.trim().trim_start_matches('0');
+                    match u32::from_str_radix(if m.is_empty() { "0" } else { m }, 8) {
+                        Ok(bits) if !mode.trim().is_empty() && bits <= 0o7777 => {
+                            if let Some(sid) = self.sftp.session_id {
+                                if !self.sftp_send(sid, SftpCmd::Chmod { paths: targets, mode: bits, recursive }) {
+                                    error = Some("SFTP 通道尚未就绪，请稍后重试".into());
+                                    self.modal = Some(Modal::SftpChmod { mode, recursive, error });
+                                } else {
+                                    self.sftp.op_pending = Some("修改权限".into());
+                                    self.sftp.checked.clear();
+                                    self.modal = None;
+                                }
+                            } else {
+                                error = Some("当前没有打开的 SFTP 会话".into());
+                                self.modal = Some(Modal::SftpChmod { mode, recursive, error });
+                            }
+                        }
+                        _ => {
+                            error = Some("权限格式无效：请填写 3-4 位八进制数字，例如 644、755、600".into());
+                            self.modal = Some(Modal::SftpChmod { mode, recursive, error });
+                        }
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::SftpChmod { mode, recursive, error });
+                }
+            }
+            Modal::SftpUploadDir { mut local_dir, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                modal_shell(ctx, 540.0, |ui| {
+                    close = modal_header(ui, ph::UPLOAD_SIMPLE, BLUE, BLUE_SOFT, "上传整个目录", &format!("递归上传本地文件夹到远端：{}", self.sftp.path));
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        let w = ui.available_width();
+                        field_block(ui, "本地文件夹路径", true, |ui| {
+                            widgets::input(ui, "sftp_upload_dir", &mut local_dir, "例如 /home/user/project 或 D:\\project", w, 38.0, Some(ph::FOLDER));
+                        });
+                        info_banner(ui, ph::INFO, "会自动创建远端子目录并逐个上传文件；已上传一部分的同名文件支持断点续传。");
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "开始上传", Some(ph::UPLOAD_SIMPLE), BtnKind::Primary, BtnSize::Md, true).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let expanded = crate::editor::expand_home(local_dir.trim());
+                    if !expanded.is_dir() {
+                        error = Some(format!("本地文件夹不存在或不是目录：{}", expanded.display()));
+                        self.modal = Some(Modal::SftpUploadDir { local_dir, error });
+                    } else if let Some(sid) = self.sftp.session_id {
+                        let dir_name = expanded.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "folder".into());
+                        let tid = self.next_transfer_id;
+                        self.next_transfer_id += 1;
+                        let remote_dir = self.sftp.path.clone();
+                        if self.sftp_send(sid, SftpCmd::UploadDir { transfer_id: tid, local_dir: expanded.to_string_lossy().to_string(), remote_dir: remote_dir.clone(), name: dir_name.clone() }) {
+                            self.transfers.insert(0, TransferItem {
+                                id: tid, session_id: sid, name: dir_name, direction: "上传".into(),
+                                local_path: expanded.to_string_lossy().to_string(), remote_path: remote_dir,
+                                total: 0, done: 0, state: TransferState::Running, speed_bps: 0.0, message: "正在递归上传目录...".into(),
+                            });
+                            self.modal = None;
+                        } else {
+                            error = Some("SFTP 通道尚未就绪".into());
+                            self.modal = Some(Modal::SftpUploadDir { local_dir, error });
+                        }
+                    } else {
+                        error = Some("当前没有打开的 SFTP 会话".into());
+                        self.modal = Some(Modal::SftpUploadDir { local_dir, error });
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::SftpUploadDir { local_dir, error });
+                }
+            }
+            Modal::SftpArchive { mut name, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                let names: Vec<String> = if !self.sftp.checked.is_empty() { self.sftp.checked.clone() } else if let Some(s) = &self.sftp.selected { vec![s.clone()] } else { Vec::new() };
+                modal_shell(ctx, 500.0, |ui| {
+                    close = modal_header(ui, ph::ARCHIVE, BLUE, BLUE_SOFT, "远端打包为 tar.gz", &format!("将当前目录中选中的 {} 项打包到 {}", names.len(), self.sftp.path));
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        let w = ui.available_width();
+                        field_block(ui, "压缩包文件名", true, |ui| {
+                            widgets::input(ui, "sftp_archive_name", &mut name, "例如 backup.tar.gz", w, 38.0, Some(ph::ARCHIVE));
+                        });
+                        widgets::text(ui, "依赖远端 tar 命令；压缩包会保存在当前远端目录。", 11.5, TEXT_4);
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "开始打包", Some(ph::ARCHIVE), BtnKind::Primary, BtnSize::Md, !names.is_empty()).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let archive = name.trim().to_string();
+                    let handle = self.sftp.session_id.and_then(|sid| self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle()));
+                    if archive.is_empty() || archive.contains('/') || archive.contains("..") {
+                        error = Some("请填写不含路径的压缩包文件名，例如 backup.tar.gz".into());
+                        self.modal = Some(Modal::SftpArchive { name, error });
+                    } else if let (Some(sid), Some(h)) = (self.sftp.session_id, handle) {
+                        let parent = ssh::parent_of_remote(&self.sftp.path);
+                        let archive_path = if self.sftp.path == "/" { format!("/{archive}") } else { format!("{}/{}", self.sftp.path.trim_end_matches('/'), archive) };
+                        let basenames: Vec<String> = names.iter().map(|p| format!("'{}'", p.rsplit('/').next().unwrap_or(p).replace('\'', "'\\''"))).collect();
+                        let cmd = format!("tar -czf '{}' -C '{}' -- {} 2>&1", archive_path.replace('\'', "'\\''"), parent.replace('\'', "'\\''"), basenames.join(" "));
+                        ssh::run_remote_action(&self.rt.handle(), h, sid, "sftp", cmd, format!("已打包为 {archive}"), 120, self.events_tx.clone(), self.ctx.clone());
+                        self.modal = None;
+                    } else {
+                        error = Some("当前 SFTP 会话不可用".into());
+                        self.modal = Some(Modal::SftpArchive { name, error });
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::SftpArchive { name, error });
+                }
+            }
+            Modal::SftpPreview { name, path, texture, error } => {
+                let mut close = false;
+                modal_shell(ctx, 840.0, |ui| {
+                    close = modal_header(ui, ph::IMAGE, BLUE, BLUE_SOFT, &format!("图片预览 · {name}"), &path);
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        if let Some(e) = &error {
+                            error_banner(ui, e.as_str());
+                        } else if let Some(tex) = &texture {
+                            let tw = tex.size_vec2();
+                            let scale = (780.0 / tw.x.max(1.0)).min(500.0 / tw.y.max(1.0)).min(1.0);
+                            ui.centered_and_justified(|ui| {
+                                ui.add(egui::Image::new(tex).fit_to_exact_size(tw * scale));
+                            });
+                            ui.add_space(6.0);
+                            widgets::text(ui, &format!("原始尺寸 {} × {} 像素", tw.x as u32, tw.y as u32), 11.5, TEXT_3);
+                        } else {
+                            widgets::text(ui, "暂无可显示的预览内容", 12.5, TEXT_3);
+                        }
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "关闭", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if close { self.modal = None; } else { self.modal = Some(Modal::SftpPreview { name, path, texture, error }); }
+            }
+            Modal::DockerExec { container_id, container_name, mut command, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                modal_shell(ctx, 560.0, |ui| {
+                    close = modal_header(ui, ph::TERMINAL_WINDOW, BLUE, BLUE_SOFT, "在容器内执行命令", &format!("{container_name} · docker exec {container_id}"));
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        let w = ui.available_width();
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        field_block(ui, "要执行的命令（在容器内通过 /bin/sh -c 运行）", true, |ui| {
+                            widgets::input(ui, "docker_exec_cmd", &mut command, "例如 ls -la /app 或 cat /etc/os-release", w, 38.0, Some(ph::TERMINAL_WINDOW));
+                        });
+                        info_banner(ui, ph::INFO, "适合执行一次性诊断命令；需要交互式 Shell 时请使用容器卡片上的「终端」按钮。");
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "执行", Some(ph::PLAY), BtnKind::Primary, BtnSize::Md, !command.trim().is_empty()).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let handle = self.docker.session_id.and_then(|sid| self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle()));
+                    if command.trim().is_empty() {
+                        error = Some("请输入要执行的命令".into());
+                        self.modal = Some(Modal::DockerExec { container_id, container_name, command, error });
+                    } else if let (Some(sid), Some(h)) = (self.docker.session_id, handle) {
+                        let req = self.log_req_seq;
+                        self.log_req_seq += 1;
+                        let cmd = format!("docker exec {} sh -c '{}' 2>&1", container_id, command.trim().replace('\'', "'\\''"));
+                        ssh::fetch_command_log(&self.rt.handle(), h, req, cmd, 30, self.events_tx.clone(), self.ctx.clone());
+                        self.modal = Some(Modal::LogViewer { request_id: req, title: format!("容器命令输出 · {container_name}"), subtitle: format!("$ {}", command.trim()), content: None, error: None });
+                    } else {
+                        error = Some("当前 Docker 会话不可用".into());
+                        self.modal = Some(Modal::DockerExec { container_id, container_name, command, error });
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::DockerExec { container_id, container_name, command, error });
+                }
+            }
+            Modal::KillPid { mut pid, mut signal, mut error } => {
+                let mut close = false;
+                let mut submit = false;
+                modal_shell(ctx, 460.0, |ui| {
+                    close = modal_header(ui, ph::PROHIBIT, RED, RED_BG, "结束指定进程", "向远端任意 PID 发送终止信号");
+                    egui::Frame::NONE.inner_margin(Margin::symmetric(24, 16)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        let w = ui.available_width();
+                        if let Some(e) = &error { error_banner(ui, e.as_str()); }
+                        ui.horizontal(|ui| {
+                            field_block(ui, "进程 PID", true, |ui| {
+                                widgets::input(ui, "kill_pid", &mut pid, "例如 12345", 200.0, 38.0, None);
+                            });
+                            field_block(ui, "信号", true, |ui| {
+                                egui::ComboBox::from_id_salt("kill_signal_combo")
+                                    .selected_text(signal.clone())
+                                    .width(150.0)
+                                    .show_ui(ui, |ui| {
+                                        for s in ["TERM", "KILL", "INT", "HUP"] {
+                                            ui.selectable_value(&mut signal, s.to_string(), s);
+                                        }
+                                    });
+                            });
+                        });
+                        widgets::text_wrap(ui, "TERM 为优雅终止（默认），KILL 为强制结束（进程无法清理临时文件）。请确认 PID 属于你了解的进程，误杀系统进程可能导致服务中断。", 11.8, TEXT_3);
+                    });
+                    footer_frame(ui, |ui| {
+                        if widgets::btn(ui, "发送信号", Some(ph::PROHIBIT), BtnKind::Danger, BtnSize::Md, !pid.trim().is_empty()).clicked() { submit = true; }
+                        if widgets::btn(ui, "取消", None, BtnKind::Secondary, BtnSize::Md, true).clicked() { close = true; }
+                    });
+                });
+                if submit {
+                    let parsed: Result<u32, _> = pid.trim().parse();
+                    let handle = self.monitor.session_id.and_then(|sid| self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle()));
+                    match (parsed, self.monitor.session_id, handle) {
+                        (Ok(p), Some(sid), Some(h)) if p > 1 => {
+                            let cmd = format!("kill -{} {} 2>&1", signal, p);
+                            ssh::run_remote_action(&self.rt.handle(), h, sid, "process", cmd, format!("已向进程 {p} 发送 SIG{signal}"), 8, self.events_tx.clone(), self.ctx.clone());
+                            self.modal = None;
+                        }
+                        (Ok(_), _, _) => {
+                            error = Some("不能结束 PID 0 或 1，请填写大于 1 的进程号".into());
+                            self.modal = Some(Modal::KillPid { pid, signal, error });
+                        }
+                        _ => {
+                            error = Some("PID 必须是正整数".into());
+                            self.modal = Some(Modal::KillPid { pid, signal, error });
+                        }
+                    }
+                } else if close {
+                    self.modal = None;
+                } else {
+                    self.modal = Some(Modal::KillPid { pid, signal, error });
+                }
+            }
         }
     }
 
@@ -1743,6 +2276,24 @@ impl App {
         }
         if form.auth == AuthMethod::PrivateKey && form.key_path.trim().is_empty() {
             return Err("密钥认证需要填写私钥文件路径".into());
+        }
+        let jump_id = form.jump_host_id.trim().to_string();
+        if !jump_id.is_empty() {
+            if Some(jump_id.as_str()) == form.editing_id.as_deref() {
+                return Err("不能把主机本身设置为自己的跳板机".into());
+            }
+            let mut cursor = jump_id.clone();
+            let mut seen: Vec<String> = form.editing_id.iter().cloned().collect();
+            while !cursor.is_empty() {
+                if seen.contains(&cursor) {
+                    return Err("跳板机配置存在循环引用，请重新选择".into());
+                }
+                seen.push(cursor.clone());
+                let Some(j) = self.data.host_by_id(&cursor) else {
+                    return Err("选择的跳板机已不存在，请重新选择".into());
+                };
+                cursor = j.jump_host_id.trim().to_string();
+            }
         }
         let tags: Vec<String> = form
             .tags
@@ -1789,6 +2340,7 @@ impl App {
                 h.remember_secret = form.remember_secret;
                 h.tags = tags;
                 h.note = form.note.trim().to_string();
+                h.jump_host_id = form.jump_host_id.trim().to_string();
                 format!("{} · {}@{}:{}", h.name, h.username, h.host, h.port)
             };
             self.add_activity("host", "更新主机", &summary);
@@ -1812,6 +2364,7 @@ impl App {
                 color: form.color.clone(),
                 last_used: None,
                 created_at: now,
+                jump_host_id: form.jump_host_id.trim().to_string(),
             };
             self.add_activity("host", "新增主机", &format!("{} · {}", host.name, host.endpoint()));
             self.data.hosts.push(host);
@@ -1829,27 +2382,36 @@ impl App {
         if form.host_id.is_empty() || self.data.host_by_id(&form.host_id).is_none() {
             return Err("请选择一条用于转发的主机".into());
         }
+        if form.kind == TunnelKind::Remote && form.host_id.is_empty() {
+            return Err("远程转发需要选择一条 SSH 主机".into());
+        }
         let bind_addr = if form.bind_addr.trim().is_empty() { "127.0.0.1".to_string() } else { form.bind_addr.trim().to_string() };
-        let local_port: u16 = form.local_port.trim().parse().map_err(|_| "本地端口必须是 1 - 65535 之间的数字")?;
+        let local_port: u16 = form.local_port.trim().parse().map_err(|_| "监听端口必须是 1 - 65535 之间的数字")?;
         if local_port == 0 {
-            return Err("本地端口必须在 1 - 65535 之间".into());
+            return Err("监听端口必须在 1 - 65535 之间".into());
         }
-        if self
-            .data
-            .tunnels
-            .iter()
-            .any(|t| Some(t.id.as_str()) != form.editing_id.as_deref() && t.bind_addr == bind_addr && t.local_port == local_port)
-        {
-            return Err(format!("本地地址 {bind_addr}:{local_port} 已被另一条隧道使用"));
+        let duplicate = self.data.tunnels.iter().any(|t| {
+            Some(t.id.as_str()) != form.editing_id.as_deref()
+                && t.bind_addr == bind_addr
+                && t.local_port == local_port
+                && (t.kind == TunnelKind::Remote) == (form.kind == TunnelKind::Remote)
+                && (form.kind != TunnelKind::Remote || t.host_id == form.host_id)
+        });
+        if duplicate {
+            return Err(if form.kind == TunnelKind::Remote {
+                format!("该主机上的远端地址 {bind_addr}:{local_port} 已被另一条隧道使用")
+            } else {
+                format!("本地地址 {bind_addr}:{local_port} 已被另一条隧道使用")
+            });
         }
-        let (remote_host, remote_port) = if form.kind == TunnelKind::Local {
+        let (remote_host, remote_port) = if form.kind == TunnelKind::Local || form.kind == TunnelKind::Remote {
             let rh = form.remote_host.trim().to_string();
             if rh.is_empty() {
-                return Err("本地转发需要填写远端目标主机".into());
+                return Err(if form.kind == TunnelKind::Remote { "远程转发需要填写本地目标主机".into() } else { "本地转发需要填写远端目标主机".into() });
             }
-            let rp: u16 = form.remote_port.trim().parse().map_err(|_| "远端端口必须是 1 - 65535 之间的数字")?;
+            let rp: u16 = form.remote_port.trim().parse().map_err(|_| "目标端口必须是 1 - 65535 之间的数字")?;
             if rp == 0 {
-                return Err("远端端口必须在 1 - 65535 之间".into());
+                return Err("目标端口必须在 1 - 65535 之间".into());
             }
             (rh, rp)
         } else {
@@ -1945,7 +2507,7 @@ impl App {
             return Err("私钥口令至少需要 4 个字符（留空表示不加密）".into());
         }
         let comment = if form.comment.trim().is_empty() { name } else { form.comment.trim() };
-        let info = keys::generate_key(&self.store.keys_dir, name, comment, &form.passphrase)?;
+        let info = keys::generate_key_with(&self.store.keys_dir, name, comment, &form.passphrase, &form.algorithm)?;
         self.refresh_keys();
         self.add_activity("key", "生成 SSH 密钥", &format!("{} · {}", info.name, info.algorithm));
         self.save();

@@ -47,10 +47,11 @@ impl App {
         let total_bytes: u64 = self.tunnel_runtime.values().map(|r| r.bytes_up + r.bytes_down).sum();
         let total_conns: u64 = self.tunnel_runtime.values().map(|r| r.total_conns).sum();
         let local_rules = self.data.tunnels.iter().filter(|t| t.kind == TunnelKind::Local).count();
-        let dynamic_rules = total - local_rules;
+        let remote_rules = self.data.tunnels.iter().filter(|t| t.kind == TunnelKind::Remote).count();
+        let dynamic_rules = total - local_rules - remote_rules;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            stat_card(ui, card_w, 100.0, ph::PLUGS_CONNECTED, "转发规则", &format!("{total}"), &format!("{local_rules} 本地 · {dynamic_rules} 动态"), BLUE, BLUE_SOFT);
+            stat_card(ui, card_w, 100.0, ph::PLUGS_CONNECTED, "转发规则", &format!("{total}"), &format!("{local_rules} 本地 · {remote_rules} 远程 · {dynamic_rules} 动态"), BLUE, BLUE_SOFT);
             stat_card(ui, card_w, 100.0, ph::PLAY, "运行中隧道", &format!("{running}"), &format!("{} 条已停止", total.saturating_sub(running)), GREEN_DARK, GREEN_BG);
             stat_card(ui, card_w, 100.0, ph::USERS, "活动连接", &format!("{active_conns}"), &format!("累计 {total_conns} 次连接"), INDIGO, alpha(INDIGO, 20));
             stat_card(ui, card_w, 100.0, ph::CLOUD_ARROW_DOWN, "累计流量", &format_bytes(total_bytes), "上行 + 下行", SKY, alpha(SKY, 22));
@@ -88,10 +89,10 @@ impl App {
             Some(TunnelAction::Delete(id)) => {
                 if let Some(rule) = self.data.tunnels.iter().find(|t| t.id == id).cloned() {
                     let host_name = self.data.host_by_id(&rule.host_id).map(|h| h.name.clone()).unwrap_or_else(|| "已删除的主机".into());
-                    let route = if rule.kind == TunnelKind::Local {
-                        format!("{}:{}  →  {}:{}", rule.bind_addr, rule.local_port, rule.remote_host, rule.remote_port)
-                    } else {
-                        format!("{}:{}  →  SOCKS5 动态代理", rule.bind_addr, rule.local_port)
+                    let route = match rule.kind {
+                        TunnelKind::Local => format!("{}:{}  →  {}:{}", rule.bind_addr, rule.local_port, rule.remote_host, rule.remote_port),
+                        TunnelKind::Remote => format!("远端 {}:{}  →  本地 {}:{}", rule.bind_addr, rule.local_port, rule.remote_host, rule.remote_port),
+                        TunnelKind::Dynamic => format!("{}:{}  →  SOCKS5 动态代理", rule.bind_addr, rule.local_port),
                     };
                     self.modal = Some(Modal::Confirm {
                         title: "删除端口转发".into(),
@@ -124,11 +125,12 @@ impl App {
         let host = self.data.host_by_id(&rule.host_id);
         let host_name = host.map(|h| h.name.clone()).unwrap_or_else(|| "未知主机".into());
         let is_dynamic = rule.kind == TunnelKind::Dynamic;
+        let is_remote = rule.kind == TunnelKind::Remote;
         let is_connecting = rt.state == TunnelState::Connecting;
 
         let tile = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 14.0), Vec2::splat(30.0));
         p.rect(tile, CornerRadius::same(4), BG_MUTED, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-        p.text(tile.center(), Align2::CENTER_CENTER, if is_dynamic { ph::GLOBE } else { ph::PLUGS_CONNECTED }, font_regular(15.0), TEXT_3);
+        p.text(tile.center(), Align2::CENTER_CENTER, if is_dynamic { ph::GLOBE } else if is_remote { ph::ARROW_LEFT } else { ph::PLUGS_CONNECTED }, font_regular(15.0), TEXT_3);
 
         let x = rect.left() + 54.0;
         let right_controls = 170.0;
@@ -169,6 +171,8 @@ impl App {
         // 转发路径
         let route = if is_dynamic {
             format!("{}:{}  →  SOCKS5 动态代理  ·  通过 {}", rule.bind_addr, rule.local_port, host_name)
+        } else if is_remote {
+            format!("远端 {}:{}  →  本地 {}:{}  ·  通过 {}", rule.bind_addr, rule.local_port, rule.remote_host, rule.remote_port, host_name)
         } else {
             format!("{}:{}  →  {}:{}  ·  通过 {}", rule.bind_addr, rule.local_port, rule.remote_host, rule.remote_port, host_name)
         };
@@ -180,6 +184,8 @@ impl App {
             rule.note.clone()
         } else if is_dynamic {
             "在本地开启 SOCKS5 代理，浏览器或应用配置该代理后即可访问远端内网".into()
+        } else if is_remote {
+            "在远端服务器监听端口，把访问转发到本机服务（-R），断线后自动重连".into()
         } else {
             "把远端服务映射到本地监听端口，仅本机或指定地址可访问".into()
         };
@@ -195,7 +201,7 @@ impl App {
                 format_bytes(rt.bytes_up),
                 format_bytes(rt.bytes_down)
             ),
-            TunnelState::Connecting => format!("正在通过 {} 登录并建立转发通道...", host_name),
+            TunnelState::Connecting => format!("正在通过 {} 登录并建立转发通道（断线后自动重连）...", host_name),
             TunnelState::Error => format!("错误：{}", rt.error.clone().unwrap_or_else(|| "隧道启动失败".into())),
             TunnelState::Stopped => "隧道未启动，打开右侧开关即可开始转发".into(),
         };

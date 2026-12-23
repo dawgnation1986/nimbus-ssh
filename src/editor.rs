@@ -239,6 +239,25 @@ impl EditorTab {
     }
 }
 
+#[derive(Clone)]
+pub struct ClosedTab {
+    pub path: PathBuf,
+    pub name: String,
+    pub content: String,
+    pub saved: String,
+    pub language: Lang,
+    pub remote: Option<RemoteFileRef>,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+}
+
+#[derive(Clone)]
+pub struct ProjectMatch {
+    pub path: PathBuf,
+    pub line: usize,
+    pub text: String,
+}
+
 pub struct EditorState {
     pub current_dir: PathBuf,
     pub tree_entries: Vec<DirEntryInfo>,
@@ -253,6 +272,21 @@ pub struct EditorState {
     pub word_wrap: bool,
     pub cursor_line: usize,
     pub cursor_col: usize,
+    pub goto_open: bool,
+    pub goto_query: String,
+    pub focus_goto_once: bool,
+    pub pending_goto_line: Option<usize>,
+    pub closed_tabs: Vec<ClosedTab>,
+    pub project_search_open: bool,
+    pub project_search_query: String,
+    pub project_replace_query: String,
+    pub project_search_results: Vec<ProjectMatch>,
+    pub project_search_info: Option<String>,
+    pub project_searching: bool,
+    pub completion_open: bool,
+    pub completion_items: Vec<String>,
+    pub completion_prefix: String,
+    pub completion_sel: usize,
     pub focus_editor_once: bool,
     pub reset_cursor_once: bool,
     pub focus_find_once: bool,
@@ -287,6 +321,21 @@ impl Default for EditorState {
             word_wrap: false,
             cursor_line: 1,
             cursor_col: 1,
+            goto_open: false,
+            goto_query: String::new(),
+            focus_goto_once: false,
+            pending_goto_line: None,
+            closed_tabs: Vec::new(),
+            project_search_open: false,
+            project_search_query: String::new(),
+            project_replace_query: String::new(),
+            project_search_results: Vec::new(),
+            project_search_info: None,
+            project_searching: false,
+            completion_open: false,
+            completion_items: Vec::new(),
+            completion_prefix: String::new(),
+            completion_sel: 0,
             focus_editor_once: false,
             reset_cursor_once: false,
             focus_find_once: false,
@@ -490,7 +539,20 @@ impl EditorState {
 
     pub fn close_tab(&mut self, id: u64) {
         let Some(pos) = self.tabs.iter().position(|t| t.id == id) else { return };
-        self.tabs.remove(pos);
+        let removed = self.tabs.remove(pos);
+        self.closed_tabs.push(ClosedTab {
+            path: removed.path,
+            name: removed.name,
+            content: removed.content,
+            saved: removed.saved,
+            language: removed.language,
+            remote: removed.remote,
+            cursor_line: removed.cursor_line,
+            cursor_col: removed.cursor_col,
+        });
+        if self.closed_tabs.len() > 20 {
+            self.closed_tabs.remove(0);
+        }
         if self.active_tab == Some(id) {
             self.active_tab = if self.tabs.is_empty() {
                 None
@@ -498,6 +560,50 @@ impl EditorState {
                 Some(self.tabs[pos.min(self.tabs.len() - 1)].id)
             };
         }
+    }
+
+    /// 重新打开最近关闭的标签（Ctrl+Shift+T / 标签栏按钮）。
+    pub fn reopen_closed_tab(&mut self) -> Option<String> {
+        let closed = self.closed_tabs.pop()?;
+        // 若相同路径已打开，直接激活
+        if let Some(existing) = self.tabs.iter().find(|t| t.path == closed.path && t.remote.is_some() == closed.remote.is_some()) {
+            self.active_tab = Some(existing.id);
+            return Some(existing.name.clone());
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let name = closed.name.clone();
+        self.tabs.push(EditorTab {
+            id,
+            path: closed.path,
+            name,
+            content: closed.content,
+            saved: closed.saved,
+            language: closed.language,
+            cursor_line: closed.cursor_line,
+            cursor_col: closed.cursor_col,
+            remote: closed.remote,
+            saving: false,
+            save_req: None,
+            save_snapshot: None,
+        });
+        self.active_tab = Some(id);
+        Some(closed.name)
+    }
+
+    /// 将指定行号的光标位置转换为字符索引。
+    pub fn line_start_char_index(content: &str, line: usize) -> usize {
+        let target = line.max(1);
+        let mut cur_line = 1usize;
+        for (idx, ch) in content.chars().enumerate() {
+            if cur_line >= target {
+                return idx;
+            }
+            if ch == '\n' {
+                cur_line += 1;
+            }
+        }
+        content.chars().count()
     }
 
     pub fn save_active(&mut self) -> Result<PathBuf, String> {
@@ -803,4 +909,147 @@ fn highlight_markdown(text: &str, font: &FontId, wrap_width: f32, wrap: bool) ->
         job.append(line, 0.0, f.clone());
     }
     job
+}
+
+/// 在 content 中查找与 cursor_char（字符索引，位于光标前）相邻的括号并返回 (光标侧括号索引, 匹配括号索引)。
+pub fn match_bracket(content: &str, cursor_char: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.is_empty() { return None; }
+    let pair_of = |c: char| -> Option<(char, bool)> {
+        match c {
+            '(' => Some((')', true)),
+            '[' => Some((']', true)),
+            '{' => Some(('}', true)),
+            ')' => Some(('(', false)),
+            ']' => Some(('[', false)),
+            '}' => Some(('{', false)),
+            _ => None,
+        }
+    };
+    let mut cand: Option<(usize, char, bool)> = None;
+    if cursor_char > 0 {
+        let idx = (cursor_char - 1).min(chars.len() - 1);
+        if let Some((other, forward)) = pair_of(chars[idx]) { cand = Some((idx, other, forward)); }
+    }
+    if cand.is_none() && cursor_char < chars.len() {
+        let idx = cursor_char;
+        if let Some((other, forward)) = pair_of(chars[idx]) { cand = Some((idx, other, forward)); }
+    }
+    let (start, other, forward) = cand?;
+    if forward {
+        let mut depth = 0i32;
+        for i in start..chars.len() {
+            if chars[i] == chars[start] { depth += 1; }
+            else if chars[i] == other {
+                depth -= 1;
+                if depth == 0 { return Some((start, i)); }
+            }
+        }
+    } else {
+        let mut depth = 0i32;
+        for i in (0..=start).rev() {
+            if chars[i] == chars[start] { depth += 1; }
+            else if chars[i] == other {
+                depth -= 1;
+                if depth == 0 { return Some((start, i)); }
+            }
+        }
+    }
+    None
+}
+
+/// 按语言提供关键字与当前文档标识符补全候选项。
+pub fn completion_candidates(lang: Lang, content: &str, prefix: &str) -> Vec<String> {
+    if prefix.is_empty() { return Vec::new(); }
+    let lower = prefix.to_lowercase();
+    let keywords: &[&str] = match lang {
+        Lang::Rust => &["fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "match", "if", "else", "for", "while", "loop", "return", "use", "mod", "Vec", "String", "Option", "Result", "Some", "None", "Ok", "Err", "self", "crate", "async", "await"],
+        Lang::Python => &["def", "class", "import", "from", "return", "if", "elif", "else", "for", "while", "try", "except", "finally", "with", "as", "lambda", "None", "True", "False", "self", "yield", "async", "await"],
+        Lang::Js | Lang::Ts | Lang::Java | Lang::CSharp => &["function", "const", "let", "var", "return", "if", "else", "for", "while", "class", "import", "export", "from", "async", "await", "try", "catch", "interface", "type", "new", "this", "null", "undefined", "true", "false"],
+        Lang::Shell => &["if", "then", "else", "fi", "for", "do", "done", "while", "case", "esac", "function", "export", "local", "echo", "exit"],
+        Lang::Sql => &["SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "INDEX", "JOIN", "LEFT", "GROUP", "ORDER", "BY", "LIMIT"],
+        Lang::Go => &["func", "package", "import", "var", "const", "type", "struct", "interface", "return", "if", "else", "for", "range", "go", "defer", "chan", "map", "nil"],
+        Lang::C | Lang::Cpp => &["int", "char", "void", "return", "if", "else", "for", "while", "struct", "class", "include", "const", "static", "auto", "namespace", "public", "private"],
+        _ => &["function", "const", "let", "return", "if", "else", "true", "false", "null"],
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |w: &str| {
+        if w.to_lowercase().starts_with(&lower) && w != prefix && !out.iter().any(|x| x == w) && out.len() < 10 {
+            out.push(w.to_string());
+        }
+    };
+    for k in keywords { push(k); }
+    let mut word = String::new();
+    for ch in content.chars().chain(std::iter::once(' ')) {
+        if ch.is_alphanumeric() || ch == '_' { word.push(ch); }
+        else {
+            if word.len() > prefix.len() && word.to_lowercase().starts_with(&lower) { push(&word); }
+            word.clear();
+        }
+    }
+    // 优先前缀大小写完全一致的项
+    out.sort_by_key(|w| (!w.starts_with(prefix), w.len()));
+    out.truncate(8);
+    out
+}
+
+/// 在本地工作区内递归搜索文本（跳过 .git/target/node_modules 等目录，最多 300 条匹配）。
+pub fn project_search_files(root: &Path, query: &str) -> (Vec<ProjectMatch>, String) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || root.as_os_str().is_empty() || !root.is_dir() {
+        return (Vec::new(), "请先打开本地工作区并输入搜索内容".into());
+    }
+    let mut results: Vec<ProjectMatch> = Vec::new();
+    let mut scanned = 0usize;
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let skip_dirs = [".git", "target", "node_modules", "dist", "build", ".idea", ".vscode", "__pycache__"];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !skip_dirs.contains(&name.as_str()) && !name.starts_with('.') { stack.push(path); }
+                continue;
+            }
+            let Ok(meta) = ent.metadata() else { continue };
+            if meta.len() > 2 * 1024 * 1024 { continue; }
+            scanned += 1;
+            let Ok(content) = std::fs::read_to_string(&path) else { continue };
+            for (i, line) in content.lines().enumerate() {
+                if line.to_lowercase().contains(&q) {
+                    results.push(ProjectMatch { path: path.clone(), line: i + 1, text: line.trim().chars().take(160).collect() });
+                    if results.len() >= 300 { break; }
+                }
+            }
+            if results.len() >= 300 { break; }
+        }
+        if results.len() >= 300 { break; }
+    }
+    let info = if results.len() >= 300 {
+        format!("已扫描 {scanned} 个文件，匹配超过 300 处，仅显示前 300 处")
+    } else {
+        format!("已扫描 {scanned} 个文件，共匹配 {} 处", results.len())
+    };
+    (results, info)
+}
+
+/// 在整个工作区内替换文本，返回 (替换文件数, 替换次数)。
+pub fn project_replace_files(root: &Path, query: &str, replacement: &str) -> (usize, usize) {
+    let (matches, _) = project_search_files(root, query);
+    let mut files: Vec<PathBuf> = Vec::new();
+    for m in &matches { if !files.contains(&m.path) { files.push(m.path.clone()); } }
+    let mut replaced_files = 0usize;
+    let mut replaced_total = 0usize;
+    for path in files {
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        let count = content.matches(query).count();
+        if count == 0 { continue; }
+        let new_content = content.replace(query, replacement);
+        if std::fs::write(&path, new_content.as_bytes()).is_ok() {
+            replaced_files += 1;
+            replaced_total += count;
+        }
+    }
+    (replaced_files, replaced_total)
 }

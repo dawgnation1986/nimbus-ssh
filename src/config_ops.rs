@@ -308,6 +308,7 @@ pub fn parse_ssh_config(text: &str, defaults: &Settings, source_label: &str) -> 
                 note: format!("从 {source_label} 导入"),
                 color: "blue".into(),
                 last_used: None,
+                jump_host_id: String::new(),
                 created_at: now,
             });
         }

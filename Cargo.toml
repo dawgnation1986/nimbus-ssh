@@ -1,6 +1,6 @@
 [package]
 name = "nimbus-ssh"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Nimbus SSH - 白色主调、蓝色点缀的全能型 SSH 桌面工作台"
 license = "MIT"
@@ -14,7 +14,10 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "6.0"
 russh = "0.51.1"
 russh-sftp = "=2.1.1"
-ssh-key = { version = "0.6", features = ["ed25519", "encryption"] }
+ssh-key = { version = "0.6", features = ["ed25519", "encryption", "ecdsa", "p256", "p384", "p521", "rsa"] }
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+rsa = "0.9"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process"] }
 portable-pty = "0.9"
 vt100 = "0.15"

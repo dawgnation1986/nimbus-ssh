@@ -188,6 +188,7 @@ impl App {
             color: "blue".into(),
             last_used: None,
             created_at: now_ts(),
+            jump_host_id: String::new(),
         };
         self.connect_profile(profile, None, true, true);
     }

@@ -291,6 +291,13 @@ impl App {
         let mut switch_to_editor = false;
         let mut editor_events: Vec<EditorEvent> = Vec::new();
         let mut open_editor_entry: Option<RemoteEntry> = None;
+        let mut open_upload_dir = false;
+        let mut open_archive = false;
+        let mut open_chmod = false;
+        let mut extract_target: Option<RemoteEntry> = None;
+        let mut sha_targets: Vec<RemoteEntry> = Vec::new();
+        let mut preview_target: Option<RemoteEntry> = None;
+        let mut download_dir_target: Option<RemoteEntry> = None;
         let mut search_query_edit = self.sftp.search_query.clone();
         let mut focus_search_once = self.sftp.focus_search_once;
         self.sftp.focus_search_once = false;
@@ -503,6 +510,62 @@ impl App {
                     close_search = true;
                 }
                 table_top = srect.bottom();
+            }
+
+            // 增强工具栏（目录上传 / 打包解压 / 校验 / 权限 / 预览）
+            if sftp_ready {
+                let targets: Vec<RemoteEntry> = entries
+                    .iter()
+                    .filter(|e| checked_new.iter().any(|p| p == &e.path) || selected.as_deref() == Some(e.path.as_str()))
+                    .cloned()
+                    .collect();
+                let single_file = if targets.len() == 1 && !targets[0].is_dir { Some(&targets[0]) } else { None };
+                let single_dir = if targets.len() == 1 && targets[0].is_dir { Some(&targets[0]) } else { None };
+                let lower = single_file.map(|e| e.name.to_lowercase()).unwrap_or_default();
+                let is_image = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"].iter().any(|x| lower.ends_with(x));
+                let is_pdf = lower.ends_with(".pdf");
+                let is_archive = [".tar.gz", ".tgz", ".tar", ".zip", ".tar.xz", ".tar.bz2"].iter().any(|x| lower.ends_with(x));
+                let can_act = !list_busy && !searching;
+                let trect = Rect::from_min_size(Pos2::new(card.left() + 1.0, table_top), Vec2::new(left_w - 2.0, 44.0));
+                p.rect_filled(trect, CornerRadius::same(0), BG_CARD);
+                p.line_segment([Pos2::new(trect.left(), trect.bottom() - 0.5), Pos2::new(trect.right(), trect.bottom() - 0.5)], Stroke::new(1.0_f32, BORDER));
+                let compact_tools = left_w < 640.0;
+                let specs: [(&str, &str, bool, bool); 6] = [
+                    (ph::FOLDER_SIMPLE_PLUS, if compact_tools { "传目录" } else { "上传目录" }, false, can_act),
+                    (ph::ARCHIVE, if compact_tools { "打包" } else { "打包 tar.gz" }, false, can_act && !targets.is_empty()),
+                    (ph::FOLDER_OPEN, "解压", false, can_act && is_archive),
+                    (ph::HASH, "SHA256", false, can_act && !targets.is_empty()),
+                    (ph::LOCK_SIMPLE, if compact_tools { "权限" } else { "改权限" }, false, can_act && !targets.is_empty()),
+                    (ph::IMAGE, if compact_tools { "预览" } else { "图片/PDF 预览" }, false, can_act && single_file.is_some() && (is_image || is_pdf)),
+                ];
+                let mut tx = trect.left() + 12.0;
+                for (i, (icon, label, _primary, enabled)) in specs.iter().enumerate() {
+                    let bw = if compact_tools { 92.0 } else if *icon == ph::IMAGE { 132.0 } else { 108.0 };
+                    let brect = Rect::from_min_size(Pos2::new(tx, trect.center().y - 14.0), Vec2::new(bw, 28.0));
+                    let clicked = soft_button_at(ui, brect, icon, label, false, *enabled, &format!("sftp_tool_{i}"));
+                    if clicked {
+                        match i {
+                            0 => open_upload_dir = true,
+                            1 => open_archive = true,
+                            2 => extract_target = single_file.cloned(),
+                            3 => sha_targets = targets.clone(),
+                            4 => open_chmod = true,
+                            5 => preview_target = single_file.cloned(),
+                            _ => {}
+                        }
+                    }
+                    tx += bw + 6.0;
+                }
+                // 右侧：下载目录按钮
+                if let Some(d) = single_dir {
+                    let bw = 112.0;
+                    let dr = Rect::from_min_size(Pos2::new(trect.right() - 12.0 - bw, trect.center().y - 14.0), Vec2::new(bw, 28.0));
+                    if soft_button_at(ui, dr, ph::DOWNLOAD_SIMPLE, "下载目录", true, can_act && !list_busy && !searching, "sftp_tool_dir") {
+                        download_dir_target = Some(d.clone());
+                    }
+                }
+                let _ = &mut download_dir_target;
+                table_top = trect.bottom();
             }
 
             // 错误提示条
@@ -1239,6 +1302,90 @@ impl App {
         }
         if open_upload {
             self.modal = Some(Modal::SftpUpload { remote_dir: self.sftp.path.clone(), local_path: String::new(), error: None });
+        }
+        if open_upload_dir {
+            self.modal = Some(Modal::SftpUploadDir { local_dir: String::new(), error: None });
+        }
+        if open_archive {
+            let base = entries
+                .iter()
+                .find(|e| checked_new.iter().any(|p| p == &e.path) || selected.as_deref() == Some(e.path.as_str()))
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| "archive".into());
+            let default_name = format!("{}.tar.gz", base.trim_end_matches('/').replace(' ', "_"));
+            self.modal = Some(Modal::SftpArchive { name: default_name, error: None });
+        }
+        if open_chmod {
+            self.modal = Some(Modal::SftpChmod { mode: "644".into(), recursive: false, error: None });
+        }
+        if let Some(entry) = extract_target {
+            if let Some(h) = self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle()) {
+                let name_l = entry.name.to_lowercase();
+                let q = entry.path.replace('\'', "'\\''");
+                let dir_q = self.sftp.path.replace('\'', "'\\''");
+                let cmd = if name_l.ends_with(".zip") {
+                    format!("unzip -o '{}' -d '{}' 2>&1", q, dir_q)
+                } else {
+                    format!("tar -xf '{}' -C '{}' 2>&1", q, dir_q)
+                };
+                ssh::run_remote_action(&self.rt.handle(), h, sid, "sftp", cmd, format!("已解压 {}", entry.name), 120, self.events_tx.clone(), self.ctx.clone());
+                self.sftp.op_pending = Some(format!("正在解压 {}…", entry.name));
+            }
+        }
+        if !sha_targets.is_empty() {
+            let rid = self.log_req_seq;
+            self.log_req_seq += 1;
+            let paths: Vec<String> = sha_targets.iter().map(|e| e.path.clone()).collect();
+            let subtitle = format!("SFTP SHA256 · {} 项", paths.len());
+            if self.sftp_send(sid, SftpCmd::Sha256 { request_id: rid.clone(), paths }) {
+                self.modal = Some(Modal::LogViewer { request_id: rid, title: "校验和（SHA256）".into(), subtitle, content: None, error: None });
+            } else {
+                self.toast(NoticeKind::Error, "SFTP 通道尚未就绪，无法计算校验和");
+            }
+        }
+        if let Some(entry) = preview_target {
+            let lower = entry.name.to_lowercase();
+            if lower.ends_with(".pdf") {
+                let local = self.store.downloads_dir.join(&entry.name);
+                let local_str = local.to_string_lossy().to_string();
+                let tid = self.next_transfer_id;
+                self.next_transfer_id += 1;
+                if self.sftp_send(sid, SftpCmd::Download { transfer_id: tid, remote: entry.path.clone(), local: local_str.clone(), name: entry.name.clone(), size_hint: entry.size }) {
+                    self.transfers.insert(0, TransferItem {
+                        id: tid, session_id: sid, name: entry.name.clone(), direction: "下载".into(),
+                        local_path: local_str.clone(), remote_path: entry.path.clone(),
+                        total: entry.size, done: 0, state: TransferState::Running, speed_bps: 0.0, message: "下载后自动打开 PDF...".into(),
+                    });
+                    self.sftp.pending_preview = Some((entry.name.clone(), local_str));
+                    self.toast(NoticeKind::Info, format!("正在下载 {} 以便预览 PDF", entry.name));
+                } else {
+                    self.toast(NoticeKind::Error, "SFTP 通道尚未就绪，无法预览");
+                }
+            } else {
+                let rid = self.log_req_seq;
+                self.log_req_seq += 1;
+                if self.sftp_send(sid, SftpCmd::Preview { request_id: rid, path: entry.path.clone() }) {
+                    self.sftp.op_pending = Some(format!("正在加载预览 {}…", entry.name));
+                } else {
+                    self.toast(NoticeKind::Error, "SFTP 通道尚未就绪，无法预览");
+                }
+            }
+        }
+        if let Some(entry) = download_dir_target {
+            let local = self.store.downloads_dir.join(&entry.name);
+            let local_str = local.to_string_lossy().to_string();
+            let tid = self.next_transfer_id;
+            self.next_transfer_id += 1;
+            if self.sftp_send(sid, SftpCmd::DownloadDir { transfer_id: tid, remote: entry.path.clone(), local: local_str.clone(), name: entry.name.clone() }) {
+                self.transfers.insert(0, TransferItem {
+                    id: tid, session_id: sid, name: format!("{}/", entry.name), direction: "下载".into(),
+                    local_path: local_str, remote_path: entry.path.clone(),
+                    total: 0, done: 0, state: TransferState::Running, speed_bps: 0.0, message: "正在递归下载目录...".into(),
+                });
+                self.sftp.op_pending = Some(format!("正在递归下载目录 {}…", entry.name));
+            } else {
+                self.toast(NoticeKind::Error, "SFTP 通道尚未就绪，无法下载目录");
+            }
         }
         if open_goto {
             self.modal = Some(Modal::SftpGoto { path: self.sftp.path.clone(), error: None });

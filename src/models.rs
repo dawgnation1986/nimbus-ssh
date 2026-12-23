@@ -55,6 +55,9 @@ pub struct HostProfile {
     pub last_used: Option<i64>,
     #[serde(default)]
     pub created_at: i64,
+    /// 跳板机主机 ID（留空表示直连）。支持多级跳板：沿 jump_host_id 递归解析。
+    #[serde(default)]
+    pub jump_host_id: String,
 }
 
 fn default_group() -> String {
@@ -93,6 +96,7 @@ impl HostProfile {
 pub enum TunnelKind {
     Local,
     Dynamic,
+    Remote,
 }
 
 impl TunnelKind {
@@ -100,12 +104,14 @@ impl TunnelKind {
         match self {
             TunnelKind::Local => "本地转发",
             TunnelKind::Dynamic => "动态代理",
+            TunnelKind::Remote => "远程转发",
         }
     }
     pub fn flag(&self) -> &'static str {
         match self {
             TunnelKind::Local => "-L",
             TunnelKind::Dynamic => "-D",
+            TunnelKind::Remote => "-R",
         }
     }
 }
@@ -293,6 +299,25 @@ pub struct TransferItem {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct DiskPart {
+    pub device: String,
+    pub mount: String,
+    pub fs_type: String,
+    pub total: u64,
+    pub used: u64,
+    pub percent: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NetIf {
+    pub name: String,
+    pub rx: u64,
+    pub tx: u64,
+    pub rx_rate: f64,
+    pub tx_rate: f64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct MonitorStats {
     pub cpu_percent: f32,
     pub load1: f32,
@@ -318,6 +343,8 @@ pub struct MonitorStats {
     pub kernel: String,
     pub cores: u32,
     pub sampled_at: i64,
+    pub disks: Vec<DiskPart>,
+    pub nets: Vec<NetIf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

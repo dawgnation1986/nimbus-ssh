@@ -1,5 +1,6 @@
 mod dashboard;
 mod editor;
+pub(crate) mod git;
 mod hosts;
 mod keys;
 mod monitor;

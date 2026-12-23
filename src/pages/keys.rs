@@ -18,9 +18,13 @@ impl App {
     pub fn page_keys(&mut self, ui: &mut Ui) {
         let mut gen_clicked = false;
         let mut import_clicked = false;
+        let mut ppk_clicked = false;
         page_header(ui, "密钥管理", Page::Keys.subtitle(), |ui| {
             if widgets::btn(ui, "导入私钥", Some(ph::DOWNLOAD_SIMPLE), BtnKind::Secondary, BtnSize::Md, true).clicked() {
                 import_clicked = true;
+            }
+            if widgets::btn(ui, "导入 .ppk", Some(ph::DOWNLOAD_SIMPLE), BtnKind::Secondary, BtnSize::Md, true).clicked() {
+                ppk_clicked = true;
             }
             if widgets::btn(ui, "生成密钥", Some(ph::PLUS), BtnKind::Primary, BtnSize::Md, true).clicked() {
                 gen_clicked = true;
@@ -31,6 +35,9 @@ impl App {
         }
         if import_clicked {
             self.modal = Some(Modal::ImportKey(ImportKeyState { path: String::new(), error: None }));
+        }
+        if ppk_clicked {
+            self.modal = Some(Modal::ImportPpk { path: String::new(), error: None });
         }
         ui.add_space(4.0);
 
@@ -45,6 +52,32 @@ impl App {
         let detail = format!("应用密钥库：{}  ·  私钥文件权限 0600，不会上传。把公钥复制到远端 ~/.ssh/authorized_keys 即可免密登录。", dir_text);
         let detail = crate::shell::truncate_text(ui, &detail, font_regular(11.2), w - 62.0);
         bp.text(Pos2::new(brect.left() + 40.0, brect.center().y + 9.5), Align2::LEFT_CENTER, detail, font_regular(11.2), TEXT_3);
+        ui.add_space(10.0);
+        // known_hosts 导入 / 导出
+        let kh_count = self.known_hosts.len();
+        let (krect, _) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::hover());
+        let kp = ui.painter_at(krect);
+        kp.rect(krect, CornerRadius::same(6), BG_CARD, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        kp.text(Pos2::new(krect.left() + 16.0, krect.center().y), Align2::LEFT_CENTER, ph::CLOCK_COUNTER_CLOCKWISE, font_regular(15.0), TEXT_3);
+        kp.text(Pos2::new(krect.left() + 40.0, krect.center().y), Align2::LEFT_CENTER, format!("known_hosts 主机指纹：{kh_count} 条"), font_medium(12.5), TEXT);
+        let mut kh_import = false;
+        let mut kh_export = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(krect.shrink2(Vec2::new(10.0, 6.0))), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::btn(ui, "导出 known_hosts", Some(ph::EXPORT), BtnKind::Secondary, BtnSize::Sm, kh_count > 0).clicked() {
+                    kh_export = true;
+                }
+                if widgets::btn(ui, "导入 known_hosts", Some(ph::DOWNLOAD_SIMPLE), BtnKind::Secondary, BtnSize::Sm, true).clicked() {
+                    kh_import = true;
+                }
+            });
+        });
+        if kh_import {
+            self.modal = Some(Modal::KnownHostsImport { path: String::new(), error: None });
+        }
+        if kh_export {
+            self.modal = Some(Modal::KnownHostsExport { path: String::new(), error: None });
+        }
         ui.add_space(14.0);
 
         // 密钥均保存在应用密钥库中，由用户生成或显式导入

@@ -580,6 +580,23 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
         let tabbar = Rect::from_min_size(card.min, Vec2::new(main_w, tab_h));
         p.rect_filled(tabbar, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, BG_MUTED);
         p.line_segment([Pos2::new(tabbar.left(), tabbar.bottom() - 0.5), Pos2::new(tabbar.right(), tabbar.bottom() - 0.5)], Stroke::new(1.0_f32, BORDER));
+        let reopen_btn = Rect::from_center_size(Pos2::new(tabbar.right() - 50.0, tabbar.center().y), Vec2::splat(26.0));
+        let reopen_resp = ui.interact(reopen_btn, ui.id().with("ed_reopen_btn"), Sense::click());
+        let can_reopen = !ed.closed_tabs.is_empty();
+        if reopen_resp.hovered() && can_reopen {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            widgets::tip(&reopen_resp, "重新打开最近关闭的标签（Ctrl+Shift+T）");
+        }
+        if reopen_resp.hovered() && can_reopen {
+            p.rect_filled(reopen_btn, CornerRadius::same(4), BG_MUTED_2);
+        }
+        p.text(reopen_btn.center(), Align2::CENTER_CENTER, ph::ARROW_COUNTER_CLOCKWISE, font_regular(15.0), if can_reopen { if reopen_resp.hovered() { BLUE_DARK } else { TEXT_3 } } else { alpha(TEXT_4, 110) });
+        if reopen_resp.clicked() && can_reopen {
+            if let Some(name) = ed.reopen_closed_tab() {
+                ed.focus_editor_once = true;
+                events.push(EditorEvent::Toast(NoticeKind::Info, format!("已重新打开标签「{name}」")));
+            }
+        }
         let find_btn = Rect::from_center_size(Pos2::new(tabbar.right() - 22.0, tabbar.center().y), Vec2::splat(26.0));
         let find_resp = ui.interact(find_btn, ui.id().with("ed_find_btn"), Sense::click());
         if find_resp.hovered() {
@@ -593,7 +610,7 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
         if find_resp.clicked() && has_tab {
             find_toggle = true;
         }
-        let tabs_area = Rect::from_min_max(tabbar.min, Pos2::new(tabbar.right() - 42.0, tabbar.bottom()));
+        let tabs_area = Rect::from_min_max(tabbar.min, Pos2::new(tabbar.right() - 66.0, tabbar.bottom()));
         if ed.tabs.is_empty() {
             p.text(Pos2::new(tabs_area.left() + 14.0, tabbar.center().y), Align2::LEFT_CENTER, "没有打开的文件", font_regular(11.5), TEXT_4);
         } else {
@@ -618,7 +635,7 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
                     for (id, name, modified, active, remote) in &tabs_snapshot {
                         let name_w = ui.fonts(|f| f.layout_no_wrap(name.clone(), font_regular(12.0), TEXT).size().x);
                         let tw = (name_w + 56.0).clamp(104.0, 190.0);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(tw, tab_h), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(tw, tab_h), Sense::click_and_drag());
                         let rp = ui.painter_at(r);
                         if *active {
                             rp.rect_filled(r, CornerRadius::same(0), BG_CARD);
@@ -646,6 +663,26 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
                         } else if resp.clicked() {
                             tab_click = Some(*id);
                         }
+                        // 拖拽标签调整顺序
+                        if resp.drag_started() {
+                            ui.memory_mut(|m| m.data.insert_temp(egui::Id::new("ed_tab_drag"), *id));
+                        }
+                        let drag_src: Option<u64> = ui.memory(|m| m.data.get_temp(egui::Id::new("ed_tab_drag")));
+                        if drag_src == Some(*id) && resp.dragged() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        }
+                        if let Some(src) = drag_src {
+                            if resp.hovered() && src != *id && ui.input(|i| i.pointer.any_released()) {
+                                if let (Some(a), Some(b)) = (ed.tabs.iter().position(|t| t.id == src), ed.tabs.iter().position(|t| t.id == *id)) {
+                                    let moved = ed.tabs.remove(a);
+                                    ed.tabs.insert(b, moved);
+                                    ui.memory_mut(|m| m.data.remove::<u64>(egui::Id::new("ed_tab_drag")));
+                                }
+                            }
+                        }
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        ui.memory_mut(|m| m.data.remove::<u64>(egui::Id::new("ed_tab_drag")));
                     }
                 });
         }
@@ -743,9 +780,17 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
             vui.set_clip_rect(view_rect);
             let mut content_changed = false;
             let mut new_cursor: Option<(usize, usize)> = None;
+            let mut cursor_char_idx: Option<usize> = None;
+            let mut matched_bracket_line: Option<(char, usize)> = None;
+            let goto_line_pending = ed.pending_goto_line.take();
+            if goto_line_pending.is_some() {
+                ed.focus_editor_once = true;
+            }
             let want_focus = ed.focus_editor_once;
             ed.focus_editor_once = false;
+            let before_content = tab.content.clone();
 
+            let text_id = egui::Id::new(("editor_text", tab.id));
             egui::ScrollArea::both()
                 .id_salt(("ed_scroll", tab.id))
                 .auto_shrink([false, false])
@@ -769,11 +814,21 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
                         }
                         let avail_edit_w = (view_rect.width() - gutter_w - 24.0).max(120.0);
                         let edit_w = if wrap { avail_edit_w } else { 6000.0 };
-                        let text_id = egui::Id::new(("editor_text", tab.id));
-                        if ed.reset_cursor_once && want_focus {
+                        if ed.reset_cursor_once && want_focus && goto_line_pending.is_none() {
                             let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
                             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
                             state.store(ui.ctx(), text_id);
+                            ed.reset_cursor_once = false;
+                        }
+                        if let Some(target_line) = goto_line_pending {
+                            let total_lines = tab.content.split('\n').count().max(1);
+                            let line = target_line.clamp(1, total_lines);
+                            let ch_idx = crate::editor::EditorState::line_start_char_index(&tab.content, line);
+                            let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(ch_idx))));
+                            state.store(ui.ctx(), text_id);
+                            let target_rect = Rect::from_min_size(Pos2::new(grect.right() + 12.0, grect.top() + 8.0 + row_h * (line - 1) as f32), Vec2::new(120.0, row_h));
+                            ui.scroll_to_rect(target_rect, Some(Align::Center));
                             ed.reset_cursor_once = false;
                         }
                         if want_focus {
@@ -797,22 +852,49 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
                         if output.response.changed() {
                             content_changed = true;
                         }
+                        let mut final_char_idx: Option<usize> = None;
                         if let Some(cr) = output.cursor_range {
                             let char_idx = cr.primary.ccursor.index;
-                            let mut line = 1usize;
-                            let mut col = 1usize;
-                            for (i, ch) in tab.content.chars().enumerate() {
-                                if i >= char_idx {
-                                    break;
-                                }
-                                if ch == '\n' {
-                                    line += 1;
-                                    col = 1;
-                                } else {
-                                    col += 1;
+                            final_char_idx = Some(char_idx);
+                            if content_changed {
+                                // 自动缩进：回车后沿用上一行缩进，若上一行以 { 或 : 结尾再增加 4 空格
+                                let after = tab.content.clone();
+                                if after.len() == before_content.len() + 1 {
+                                    let byte_idx = after.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(after.len());
+                                    if byte_idx > 0 && byte_idx <= after.len() && after.as_bytes()[byte_idx - 1] == b'\n' {
+                                        let prev_line_start = before_content[..byte_idx - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                                        let prev_line = &before_content[prev_line_start..byte_idx - 1];
+                                        let indent: String = prev_line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                                        let trimmed = prev_line.trim_end();
+                                        let extra = if trimmed.ends_with('{') || trimmed.ends_with(':') { "    " } else { "" };
+                                        let insert = format!("{indent}{extra}");
+                                        if !insert.is_empty() {
+                                            tab.content.insert_str(byte_idx, &insert);
+                                            let new_idx = char_idx + insert.chars().count();
+                                            let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
+                                            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(new_idx))));
+                                            state.store(ui.ctx(), text_id);
+                                            final_char_idx = Some(new_idx);
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
                                 }
                             }
-                            new_cursor = Some((line, col));
+                            if let Some(idx) = final_char_idx {
+                                let mut line = 1usize;
+                                let mut col = 1usize;
+                                for (i, ch) in tab.content.chars().enumerate() {
+                                    if i >= idx { break; }
+                                    if ch == '\n' { line += 1; col = 1; } else { col += 1; }
+                                }
+                                new_cursor = Some((line, col));
+                                cursor_char_idx = Some(idx);
+                                if let Some((a, b)) = crate::editor::match_bracket(&tab.content, idx) {
+                                    let ch = tab.content.chars().nth(a).unwrap_or(' ');
+                                    let mline = tab.content.chars().take(b).filter(|c| *c == '\n').count() + 1;
+                                    matched_bracket_line = Some((ch, mline));
+                                }
+                            }
                         }
                     });
                     ui.add_space(18.0);
@@ -824,6 +906,110 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
                 if (tab.cursor_line, tab.cursor_col) != (l, c) {
                     tab.cursor_line = l;
                     tab.cursor_col = c;
+                }
+            }
+            // ---------- 代码补全候选（Ctrl+Space 或输入至少 2 个字符自动触发） ----------
+            if let Some(cidx) = cursor_char_idx {
+                let mut prefix = String::new();
+                let all_chars: Vec<char> = tab.content.chars().collect();
+                let upto = cidx.min(all_chars.len());
+                for ch in all_chars[..upto].iter().rev() {
+                    if ch.is_alphanumeric() || *ch == '_' { prefix.push(*ch); } else { break; }
+                }
+                prefix = prefix.chars().rev().collect();
+                let ctrl_space = ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Space));
+                let just_typed = content_changed && ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
+                if ctrl_space {
+                    // 即使前缀为空也给出语言关键字
+                    let mut items = crate::editor::completion_candidates(lang, &tab.content, if prefix.is_empty() { " " } else { &prefix });
+                    if prefix.is_empty() {
+                        items = crate::editor::completion_candidates(lang, "", "a").into_iter().chain(crate::editor::completion_candidates(lang, "", "s")).collect();
+                        items.truncate(8);
+                    }
+                    ed.completion_open = !items.is_empty();
+                    ed.completion_items = items;
+                    ed.completion_prefix = prefix;
+                    ed.completion_sel = 0;
+                } else if (ed.completion_open && !prefix.is_empty() && content_changed) || (just_typed && prefix.chars().count() >= 2) {
+                    let items = crate::editor::completion_candidates(lang, &tab.content, &prefix);
+                    ed.completion_open = !items.is_empty();
+                    ed.completion_items = items;
+                    ed.completion_prefix = prefix;
+                    ed.completion_sel = 0;
+                } else if ed.completion_open && content_changed {
+                    ed.completion_open = false;
+                }
+                if ed.completion_open {
+                    let accept_key = ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let pick = ed.completion_items.get(ed.completion_sel).cloned();
+                    if accept_key {
+                        if let Some(word) = pick {
+                            let plen = ed.completion_prefix.chars().count();
+                            let start = cidx.saturating_sub(plen);
+                            let mut chars: Vec<char> = tab.content.chars().collect();
+                            let end = cidx.min(chars.len());
+                            chars.splice(start..end, word.chars());
+                            tab.content = chars.into_iter().collect();
+                            let new_idx = start + word.chars().count();
+                            let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(new_idx))));
+                            state.store(ui.ctx(), text_id);
+                            ed.completion_open = false;
+                            ed.focus_editor_once = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
+            if ed.completion_open && !ed.completion_items.is_empty() {
+                let items = ed.completion_items.clone();
+                let sel = ed.completion_sel;
+                let prefix_len = ed.completion_prefix.chars().count();
+                let base = cursor_char_idx.unwrap_or(0);
+                let pop_pos = Pos2::new(editor_rect.left() + 96.0, (editor_rect.top() + 80.0 + row_h * tab.cursor_line as f32).min(editor_rect.bottom() - 200.0));
+                let mut chosen: Option<String> = None;
+                egui::Area::new(egui::Id::new("ed_completion_popup"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pop_pos)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, BLUE_TINT))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(190.0);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for (i, item) in items.iter().enumerate() {
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(190.0, 24.0), Sense::click());
+                                    let rp = ui.painter_at(r);
+                                    if i == sel || resp.hovered() {
+                                        rp.rect_filled(r, CornerRadius::same(4), BLUE_SOFT);
+                                    }
+                                    rp.text(Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, item, font_mono(12.0), if i == sel { BLUE_DARK } else { TEXT });
+                                    rp.text(Pos2::new(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, "Tab", font_regular(9.5), TEXT_4);
+                                    if resp.clicked() { chosen = Some(item.clone()); }
+                                }
+                                ui.add_space(2.0);
+                                ui.label(egui::RichText::new("Enter 采纳 · Esc 关闭 · 继续输入自动筛选").font(font_regular(9.8)).color(TEXT_4));
+                            });
+                    });
+                if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ed.completion_open = false;
+                }
+                if let Some(word) = chosen {
+                    let start = base.saturating_sub(prefix_len);
+                    let mut chars: Vec<char> = tab.content.chars().collect();
+                    let end = base.min(chars.len());
+                    chars.splice(start..end, word.chars());
+                    tab.content = chars.into_iter().collect();
+                    let new_idx = start + word.chars().count();
+                    let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(new_idx))));
+                    state.store(ui.ctx(), text_id);
+                    ed.completion_open = false;
+                    ed.focus_editor_once = true;
+                    ui.ctx().request_repaint();
                 }
             }
             ed.cursor_line = tab.cursor_line;
@@ -853,7 +1039,10 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
             } else {
                 sp.text(Pos2::new(status_rect.left() + 300.0, status_rect.center().y), Align2::LEFT_CENTER, "已保存", font_regular(10.6), TEXT_4);
             }
-            let tail_budget = status_rect.width() - 148.0 - 396.0 - 10.0;
+            if let Some((bch, bline)) = matched_bracket_line {
+                sp.text(Pos2::new(status_rect.left() + 404.0, status_rect.center().y), Align2::LEFT_CENTER, format!("括号匹配 {bch} → 第 {bline} 行"), font_mono(10.2), BLUE_DARK);
+            }
+            let tail_budget = status_rect.width() - 148.0 - 520.0 - 10.0;
             if tail_budget >= 130.0 {
                 let tail = crate::shell::truncate_text(ui, &format!("{name_display}  ·  {path_display}"), font_mono(10.0), tail_budget);
                 sp.text(Pos2::new(status_rect.right() - 148.0, status_rect.center().y), Align2::RIGHT_CENTER, tail, font_mono(10.0), TEXT_4);
@@ -890,6 +1079,148 @@ pub fn render_editor_page(ed: &mut EditorState, ui: &mut Ui, remote_hosts: &[Rem
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
     });
+
+    // ---------- 跳转到行弹窗（Ctrl+G） ----------
+    if ed.goto_open && has_tab {
+        let ctx = ui.ctx().clone();
+        let scr = ctx.screen_rect();
+        let mut do_close = false;
+        let mut do_goto: Option<usize> = None;
+        egui::Area::new(egui::Id::new("ed_goto_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(scr.center().x - 170.0, 150.0))
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BLUE_TINT))
+                    .corner_radius(CornerRadius::same(8))
+                    .shadow(egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(36) })
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("跳转到行").font(font_medium(12.5)).color(TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::icon_btn(ui, ph::X, Some("关闭")).clicked() { do_close = true; }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let resp = widgets::input(ui, "ed_goto_query", &mut ed.goto_query, "输入行号，例如 120", 300.0, 34.0, Some(ph::LIST_NUMBERS));
+                        if ed.focus_goto_once {
+                            let id = ui.make_persistent_id(("nimbus_input", "ed_goto_query"));
+                            ui.memory_mut(|m| m.request_focus(id));
+                            ed.focus_goto_once = false;
+                        }
+                        let enter = (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if esc { do_close = true; }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let can_go = ed.goto_query.trim().parse::<usize>().ok().filter(|n| *n >= 1).is_some();
+                            if widgets::btn(ui, "跳转", Some(ph::ARROW_RIGHT), BtnKind::Primary, BtnSize::Sm, can_go).clicked() || (enter && can_go) {
+                                do_goto = ed.goto_query.trim().parse::<usize>().ok();
+                            }
+                            widgets::text(ui, "范围 1 到文件总行数，Enter 确认", 10.8, TEXT_4);
+                        });
+                    });
+            });
+        if let Some(line) = do_goto {
+            ed.pending_goto_line = Some(line);
+            ed.goto_open = false;
+            ed.focus_editor_once = true;
+            ed.reset_cursor_once = false;
+            let _ = line;
+        } else if do_close {
+            ed.goto_open = false;
+        }
+    }
+
+    // ---------- 项目内搜索与替换（Ctrl+Shift+F） ----------
+    if ed.project_search_open {
+        let ctx = ui.ctx().clone();
+        let mut open_flag = true;
+        let mut do_search = false;
+        let mut do_replace = false;
+        let mut jump_to: Option<(PathBuf, usize)> = None;
+        egui::Window::new("项目内搜索与替换")
+            .id(egui::Id::new("ed_project_search_win"))
+            .open(&mut open_flag)
+            .default_pos(Pos2::new(240.0, 140.0))
+            .default_size(Vec2::new(560.0, 400.0))
+            .collapsible(false)
+            .resizable(true)
+            .show(&ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let r1 = widgets::input(ui, "proj_search_q", &mut ed.project_search_query, "搜索内容（不区分大小写）", 190.0, 32.0, Some(ph::MAGNIFYING_GLASS));
+                    widgets::input(ui, "proj_replace_q", &mut ed.project_replace_query, "替换为", 150.0, 32.0, Some(ph::ARROW_RIGHT));
+                    if widgets::btn(ui, "搜索", Some(ph::MAGNIFYING_GLASS), BtnKind::Primary, BtnSize::Sm, !ed.project_search_query.trim().is_empty()).clicked() || (r1.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        do_search = true;
+                    }
+                    if widgets::btn(ui, "全部替换", None, BtnKind::Secondary, BtnSize::Sm, !ed.project_search_query.trim().is_empty()).clicked() {
+                        do_replace = true;
+                    }
+                });
+                ui.add_space(4.0);
+                if let Some(info) = &ed.project_search_info {
+                    widgets::text(ui, info, 11.2, TEXT_3);
+                } else {
+                    widgets::text(ui, "在当前本地工作区中递归搜索，结果最多显示 300 条；点击结果可跳转定位。", 11.2, TEXT_4);
+                }
+                ui.separator();
+                if ed.project_search_results.is_empty() {
+                    let c = ui.available_rect_before_wrap().center();
+                    ui.painter().text(c, Align2::CENTER_CENTER, "暂无搜索结果", font_regular(12.0), TEXT_4);
+                } else {
+                    egui::ScrollArea::vertical().id_salt("proj_search_results").auto_shrink([false, false]).show(ui, |ui| {
+                        for m in ed.project_search_results.clone() {
+                            let name = m.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                            let full = m.path.to_string_lossy().to_string();
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                            let rp = ui.painter_at(r);
+                            if resp.hovered() { rp.rect_filled(r, CornerRadius::same(4), BG_MUTED); }
+                            rp.text(Pos2::new(r.left() + 6.0, r.top() + 12.0), Align2::LEFT_CENTER, format!("{name}:{}", m.line), font_medium(11.8), BLUE_DARK);
+                            rp.text(Pos2::new(r.left() + 6.0, r.top() + 28.0), Align2::LEFT_CENTER, crate::shell::truncate_text(ui, &m.text, font_mono(11.0), (r.width() - 210.0).max(100.0)), font_mono(11.0), TEXT_2);
+                            rp.text(Pos2::new(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, crate::shell::truncate_text(ui, &full, font_regular(10.2), 170.0), font_regular(10.2), TEXT_4);
+                            if resp.clicked() { jump_to = Some((m.path.clone(), m.line)); }
+                        }
+                    });
+                }
+            });
+        if !open_flag { ed.project_search_open = false; ed.completion_open = false; }
+        if do_search {
+            let (results, info) = crate::editor::project_search_files(&ed.current_dir, &ed.project_search_query);
+            ed.project_search_results = results;
+            ed.project_search_info = Some(info);
+        }
+        if do_replace {
+            let q = ed.project_search_query.trim().to_string();
+            let rep = ed.project_replace_query.clone();
+            let (files, total) = crate::editor::project_replace_files(&ed.current_dir, &q, &rep);
+            for tab in &mut ed.tabs {
+                if tab.remote.is_none() && !tab.path.as_os_str().is_empty() {
+                    if let Ok(new_content) = std::fs::read_to_string(&tab.path) {
+                        if new_content != tab.content {
+                            tab.content = new_content.clone();
+                            tab.saved = new_content;
+                        }
+                    }
+                }
+            }
+            let (results, info) = crate::editor::project_search_files(&ed.current_dir, &q);
+            ed.project_search_results = results;
+            ed.project_search_info = Some(format!("{info}（已替换 {total} 处，涉及 {files} 个文件）"));
+            events.push(EditorEvent::Toast(NoticeKind::Success, format!("项目内替换完成：{total} 处 / {files} 个文件")));
+        }
+        if let Some((path, line)) = jump_to {
+            if let Err(e) = ed.open_file(&path) {
+                events.push(EditorEvent::Toast(NoticeKind::Error, e));
+            } else {
+                ed.pending_goto_line = Some(line);
+                ed.focus_editor_once = true;
+                ed.reset_cursor_once = false;
+            }
+        }
+    }
 
     if !remote_scope {
         if need_refresh {
@@ -1557,8 +1888,14 @@ pub fn render_remote_editor_pane(
         vui.set_clip_rect(view_rect);
         let mut content_changed = false;
         let mut new_cursor: Option<(usize, usize)> = None;
+        let mut cursor_char_idx: Option<usize> = None;
+        let mut matched_bracket_line: Option<(char, usize)> = None;
+        let goto_line_pending = ed.pending_goto_line.take();
+        if goto_line_pending.is_some() { ed.focus_editor_once = true; }
         let want_focus = ed.focus_editor_once;
         ed.focus_editor_once = false;
+        let before_content = tab.content.clone();
+        let text_id = egui::Id::new(("editor_text", tab.id));
 
         egui::ScrollArea::both()
             .id_salt(("sf_ed_scroll", tab.id))
@@ -1583,11 +1920,21 @@ pub fn render_remote_editor_pane(
                     }
                     let avail_edit_w = (view_rect.width() - gutter_w - 24.0).max(120.0);
                     let edit_w = if wrap { avail_edit_w } else { 6000.0 };
-                    let text_id = egui::Id::new(("editor_text", tab.id));
-                    if ed.reset_cursor_once && want_focus {
+                    if ed.reset_cursor_once && want_focus && goto_line_pending.is_none() {
                         let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
                         state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
                         state.store(ui.ctx(), text_id);
+                        ed.reset_cursor_once = false;
+                    }
+                    if let Some(target_line) = goto_line_pending {
+                        let total_lines = tab.content.split('\n').count().max(1);
+                        let line = target_line.clamp(1, total_lines);
+                        let ch_idx = crate::editor::EditorState::line_start_char_index(&tab.content, line);
+                        let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(ch_idx))));
+                        state.store(ui.ctx(), text_id);
+                        let target_rect = Rect::from_min_size(Pos2::new(grect.right() + 12.0, grect.top() + 8.0 + row_h * (line - 1) as f32), Vec2::new(120.0, row_h));
+                        ui.scroll_to_rect(target_rect, Some(Align::Center));
                         ed.reset_cursor_once = false;
                     }
                     if want_focus {
@@ -1613,24 +1960,44 @@ pub fn render_remote_editor_pane(
                     }
                     if let Some(cr) = output.cursor_range {
                         let char_idx = cr.primary.ccursor.index;
+                        let mut final_char_idx = char_idx;
+                        if content_changed && tab.content.len() == before_content.len() + 1 {
+                            let byte_idx = tab.content.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(tab.content.len());
+                            if byte_idx > 0 && byte_idx <= tab.content.len() && tab.content.as_bytes()[byte_idx - 1] == b'\n' {
+                                let prev_line_start = before_content[..byte_idx - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                                let prev_line = &before_content[prev_line_start..byte_idx - 1];
+                                let indent: String = prev_line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                                let trimmed = prev_line.trim_end();
+                                let extra = if trimmed.ends_with('{') || trimmed.ends_with(':') { "    " } else { "" };
+                                let insert = format!("{indent}{extra}");
+                                if !insert.is_empty() {
+                                    tab.content.insert_str(byte_idx, &insert);
+                                    final_char_idx = char_idx + insert.chars().count();
+                                    let mut state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
+                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(final_char_idx))));
+                                    state.store(ui.ctx(), text_id);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
                         let mut line = 1usize;
                         let mut col = 1usize;
                         for (i, ch) in tab.content.chars().enumerate() {
-                            if i >= char_idx {
-                                break;
-                            }
-                            if ch == '\n' {
-                                line += 1;
-                                col = 1;
-                            } else {
-                                col += 1;
-                            }
+                            if i >= final_char_idx { break; }
+                            if ch == '\n' { line += 1; col = 1; } else { col += 1; }
                         }
                         new_cursor = Some((line, col));
+                        cursor_char_idx = Some(final_char_idx);
+                        if let Some((a, b)) = crate::editor::match_bracket(&tab.content, final_char_idx) {
+                            let ch = tab.content.chars().nth(a).unwrap_or(' ');
+                            let mline = tab.content.chars().take(b).filter(|c| *c == '\n').count() + 1;
+                            matched_bracket_line = Some((ch, mline));
+                        }
                     }
                 });
                 ui.add_space(18.0);
             });
+        let _ = cursor_char_idx;
         if content_changed {
             tab.cursor_line = new_cursor.map(|c| c.0).unwrap_or(tab.cursor_line);
             tab.cursor_col = new_cursor.map(|c| c.1).unwrap_or(tab.cursor_col);
@@ -1654,7 +2021,8 @@ pub fn render_remote_editor_pane(
             "已同步到远端".to_string()
         };
         let state_color = if saving || modified { BLUE_DARK } else { TEXT_4 };
-        let status_line = format!("{line_col}  ·  {lang_label}  ·  {state_text}");
+        let bracket_txt = matched_bracket_line.map(|(bch, bline)| format!("  ·  括号匹配 {bch} → 第 {bline} 行")).unwrap_or_default();
+        let status_line = format!("{line_col}  ·  {lang_label}  ·  {state_text}{bracket_txt}");
         let status_max = (status_rect.width() - 124.0).max(60.0);
         let status_line = crate::shell::truncate_text(ui, &status_line, font_regular(10.6), status_max);
         sp.text(Pos2::new(status_rect.left() + 12.0, status_rect.center().y), Align2::LEFT_CENTER, status_line, font_regular(10.6), if modified || saving { state_color } else { TEXT_3 });

@@ -221,7 +221,7 @@ impl App {
         x += 66.0;
         tp.line_segment([Pos2::new(x, cy - 9.0), Pos2::new(x, cy + 9.0)], Stroke::new(1.0_f32, BORDER));
         x += 14.0;
-        let ep_max = (toolbar_rect.width() - 612.0).clamp(60.0, 260.0);
+        let ep_max = (toolbar_rect.width() - 760.0).clamp(60.0, 260.0);
         let ep = crate::shell::truncate_text(ui, &endpoint, font_mono(12.0), ep_max);
         tp.text(Pos2::new(x, cy), Align2::LEFT_CENTER, ep.clone(), font_mono(12.0), TEXT_2);
         let ep_w = ui.fonts(|f| f.layout_no_wrap(ep.clone(), font_mono(12.0), TEXT_2).size().x);
@@ -235,7 +235,7 @@ impl App {
         }
 
         let connected = status == SessionStatus::Connected;
-        let btns_rect = Rect::from_min_max(Pos2::new(toolbar_rect.right() - 430.0, toolbar_rect.top() + 7.0), Pos2::new(toolbar_rect.right() - 8.0, toolbar_rect.bottom() - 7.0));
+        let btns_rect = Rect::from_min_max(Pos2::new(toolbar_rect.right() - 580.0, toolbar_rect.top() + 7.0), Pos2::new(toolbar_rect.right() - 8.0, toolbar_rect.bottom() - 7.0));
         let mut btns_ui = ui.new_child(
             UiBuilder::new()
                 .id_salt("term_toolbar_btns")
@@ -250,6 +250,9 @@ impl App {
         let mut act_sftp = false;
         let mut act_reconnect = false;
         let mut act_disconnect = false;
+        let mut act_split = false;
+        let mut act_split_dir = false;
+        let mut act_search = false;
         if toolbar_button(&mut btns_ui, ph::POWER, "断开", connected, true) {
             act_disconnect = true;
         }
@@ -267,6 +270,32 @@ impl App {
         }
         if toolbar_button(&mut btns_ui, ph::COPY, "复制屏幕", connected, false) {
             act_copy = true;
+        }
+        if toolbar_button(&mut btns_ui, ph::MAGNIFYING_GLASS, "搜索", true, false) {
+            act_search = true;
+        }
+        if self.term_split && toolbar_button(&mut btns_ui, if self.term_split_dir == 0 { ph::ARROWS_DOWN_UP } else { ph::ARROWS_LEFT_RIGHT }, if self.term_split_dir == 0 { "上下分屏" } else { "左右分屏" }, true, false) {
+            act_split_dir = true;
+        }
+        if toolbar_button(&mut btns_ui, if self.term_split { ph::SQUARE_SPLIT_HORIZONTAL } else { ph::SQUARE_SPLIT_HORIZONTAL }, if self.term_split { "取消分屏" } else { "分屏" }, self.sessions.len() > 1 || self.term_split, false) {
+            act_split = true;
+        }
+        if act_split {
+            self.term_split = !self.term_split;
+            if self.term_split {
+                if self.term_secondary.filter(|id| *id != active_id && self.sessions.iter().any(|s| s.id == *id)).is_none() {
+                    self.term_secondary = self.sessions.iter().find(|s| s.id != active_id).map(|s| s.id);
+                }
+                if self.term_secondary.is_none() {
+                    self.toast(crate::events::NoticeKind::Info, "再打开一个会话后即可分屏对照");
+                }
+            }
+        }
+        if act_split_dir {
+            self.term_split_dir = if self.term_split_dir == 0 { 1 } else { 0 };
+        }
+        if act_search {
+            self.term_search_open = !self.term_search_open;
         }
 
         let mut retry_clicked = false;
@@ -359,7 +388,7 @@ impl App {
 
         // ---------- 终端主体 ----------
         let status_h = 28.0;
-        let term_rect = Rect::from_min_max(
+        let mut term_rect = Rect::from_min_max(
             Pos2::new(card.left() + 1.0, content_top),
             Pos2::new(card.right() - 1.0, card.bottom() - status_h),
         );
@@ -369,69 +398,126 @@ impl App {
         let mut screen_empty = false;
         let mut copy_from_term: Option<String> = None;
         let mut want_paste = false;
-        if term_rect.height() > 40.0 {
-            if let Some(pos) = self.sessions.iter().position(|s| s.id == active_id) {
-                let settings = self.data.settings.clone();
-                let theme = crate::terminal::terminal_theme(&settings.term_theme);
-                let cursor_on = if settings.cursor_blink {
-                    ((ui.input(|i| i.time) * 1.4) as i64) % 2 == 0
-                } else {
-                    true
-                };
-                let can_input = self.palette.open == false && self.modal.is_none() && !retry_clicked;
-                let mut term_ui = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt("terminal_host")
-                        .max_rect(term_rect)
-                        .layout(Layout::top_down(Align::LEFT)),
-                );
-                term_ui.set_clip_rect(term_rect);
-                let session = &mut self.sessions[pos];
-                let result = crate::terminal::render_terminal(
-                    &mut term_ui,
-                    ("terminal_view", active_id),
-                    &mut session.terminal,
-                    &theme,
-                    settings.term_font_size,
-                    cursor_on,
-                );
-                term_cols = result.cols;
-                term_rows = result.rows;
-                scrollback = session.terminal.scrollback;
-                screen_empty = session.terminal.visible_text().trim().is_empty();
-                if let Some((cols, rows)) = result.size_changed {
-                    if session.status == SessionStatus::Connected {
-                        session.send_resize(cols, rows);
-                    }
+        let can_input = self.palette.open == false && self.modal.is_none() && !retry_clicked;
+
+        // 终端搜索栏
+        if self.term_search_open && term_rect.height() > 90.0 {
+            let srect = Rect::from_min_size(term_rect.min, Vec2::new(term_rect.width(), 40.0));
+            let sp = ui.painter_at(srect);
+            sp.rect_filled(srect, CornerRadius::same(0), BG_MUTED);
+            sp.line_segment([Pos2::new(srect.left(), srect.bottom() - 0.5), Pos2::new(srect.right(), srect.bottom() - 0.5)], Stroke::new(1.0_f32, BORDER));
+            let mut sui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("term_search_bar")
+                    .max_rect(srect.shrink2(Vec2::new(10.0, 5.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            sui.set_clip_rect(srect);
+            sui.spacing_mut().item_spacing.x = 6.0;
+            widgets::input(&mut sui, "term_search_query", &mut self.term_search_query, "在当前终端输出（含回滚缓冲）中搜索…", 300.0, 30.0, Some(ph::MAGNIFYING_GLASS));
+            let q = self.term_search_query.trim().to_lowercase();
+            let plain = self.sessions.iter().find(|s| s.id == active_id).map(|s| crate::terminal::strip_ansi(&s.transcript)).unwrap_or_default();
+            let matches: Vec<usize> = if q.is_empty() {
+                Vec::new()
+            } else {
+                plain.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&q)).map(|(i, _)| i).collect()
+            };
+            let total_matches = matches.len();
+            let total_lines = plain.lines().count();
+            let label = if q.is_empty() { "输入关键字后回车定位".to_string() } else if total_matches == 0 { "没有匹配".to_string() } else { format!("第 {} / {} 处匹配", self.term_search_idx.min(total_matches.saturating_sub(1)) + 1, total_matches) };
+            widgets::text(&mut sui, &label, 11.2, if total_matches > 0 { BLUE_DARK } else { TEXT_4 });
+            let mut jump: Option<usize> = None;
+            let enter = sui.input(|i| i.key_pressed(egui::Key::Enter));
+            let shift = sui.input(|i| i.modifiers.shift);
+            if enter && total_matches > 0 {
+                if shift { self.term_search_idx = if self.term_search_idx == 0 { total_matches - 1 } else { self.term_search_idx - 1 }; } else { self.term_search_idx = (self.term_search_idx + 1) % total_matches; }
+                jump = Some(self.term_search_idx);
+            }
+            if widgets::btn(&mut sui, "上一个", Some(ph::ARROW_UP), BtnKind::Secondary, BtnSize::Sm, total_matches > 0).clicked() {
+                self.term_search_idx = if self.term_search_idx == 0 { total_matches.saturating_sub(1) } else { self.term_search_idx - 1 };
+                jump = Some(self.term_search_idx);
+            }
+            if widgets::btn(&mut sui, "下一个", Some(ph::ARROW_DOWN), BtnKind::Secondary, BtnSize::Sm, total_matches > 0).clicked() {
+                self.term_search_idx = if total_matches == 0 { 0 } else { (self.term_search_idx + 1) % total_matches };
+                jump = Some(self.term_search_idx);
+            }
+            sui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::icon_btn(ui, ph::X, Some("关闭搜索（Ctrl+F）")).clicked() {
+                    self.term_search_open = false;
                 }
-                if self.focus_terminal_once {
-                    term_ui.memory_mut(|m| m.request_focus(result.response.id));
-                    self.focus_terminal_once = false;
-                }
-                if result.response.clicked() {
-                    term_ui.memory_mut(|m| m.request_focus(result.response.id));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-                }
-                let has_focus = term_ui.memory(|m| m.has_focus(result.response.id));
-                if can_input && has_focus && session.status == SessionStatus::Connected {
-                    let (copy_sc, paste_sc) = ui.ctx().input_mut(|i| {
-                        (
-                            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::C),
-                            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::V),
-                        )
-                    });
-                    if copy_sc {
-                        copy_from_term = Some(session.terminal.visible_text());
-                    } else if paste_sc {
-                        want_paste = true;
-                    } else {
-                        let bytes = crate::terminal::terminal_input_from_events(ui.ctx());
-                        if !bytes.is_empty() {
-                            session.send_input(&bytes);
-                        }
+            });
+            if let Some(idx) = jump {
+                if let Some(&line_no) = matches.get(idx) {
+                    let offset = total_lines.saturating_sub(1).saturating_sub(line_no);
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == active_id) {
+                        let max_sb = 3000usize;
+                        let off = offset.min(max_sb);
+                        s.terminal.parser.set_scrollback(off);
+                        s.terminal.scrollback = if s.terminal.parser.screen().scrollback() == 0 { 0 } else { off };
+                        s.terminal.scrollback = s.terminal.parser.screen().scrollback();
+                        self.toast(crate::events::NoticeKind::Info, format!("已定位到第 {} 行匹配", line_no + 1));
                     }
                 }
             }
+            term_rect = Rect::from_min_max(Pos2::new(term_rect.left(), srect.bottom()), term_rect.max);
+        }
+
+        let request_focus_main = self.focus_terminal_once;
+        self.focus_terminal_once = false;
+        if self.term_split && term_rect.height() > 90.0 {
+            let secondary_id = self.term_secondary.filter(|id| *id != active_id && self.sessions.iter().any(|s| s.id == *id))
+                .or_else(|| self.sessions.iter().find(|s| s.id != active_id).map(|s| s.id))
+                .unwrap_or(active_id);
+            self.term_secondary = Some(secondary_id);
+            let gap = 2.0;
+            let (rect_a, rect_b, div) = if self.term_split_dir == 0 {
+                let half = (term_rect.width() - gap) / 2.0;
+                (
+                    Rect::from_min_max(term_rect.min, Pos2::new(term_rect.left() + half, term_rect.bottom())),
+                    Rect::from_min_max(Pos2::new(term_rect.left() + half + gap, term_rect.top()), term_rect.max),
+                    Rect::from_min_size(Pos2::new(term_rect.left() + half, term_rect.top()), Vec2::new(gap, term_rect.height())),
+                )
+            } else {
+                let half = (term_rect.height() - gap) / 2.0;
+                (
+                    Rect::from_min_max(term_rect.min, Pos2::new(term_rect.right(), term_rect.top() + half)),
+                    Rect::from_min_max(Pos2::new(term_rect.left(), term_rect.top() + half + gap), term_rect.max),
+                    Rect::from_min_size(Pos2::new(term_rect.left(), term_rect.top() + half), Vec2::new(term_rect.width(), gap)),
+                )
+            };
+            ui.painter_at(term_rect).rect_filled(div, CornerRadius::same(0), BORDER_STRONG);
+            // 分屏标题条
+            for (r, sid, label) in [(&rect_a, active_id, "主视图"), (&rect_b, secondary_id, "分屏视图")] {
+                let tag = Rect::from_min_size(Pos2::new(r.left() + 8.0, r.bottom() - 24.0), Vec2::new(120.0, 20.0));
+                ui.painter_at(*r).rect_filled(tag, CornerRadius::same(4), alpha(BG_CARD, 220));
+                let title = self.sessions.iter().find(|s| s.id == sid).map(|s| s.title.clone()).unwrap_or_else(|| "会话".into());
+                ui.painter_at(*r).text(Pos2::new(tag.left() + 6.0, tag.center().y), Align2::LEFT_CENTER, format!("{label} · {title}"), font_regular(10.2), TEXT_3);
+            }
+            let out_a = self.render_term_pane(ui, rect_a.shrink2(Vec2::new(0.0, 0.0)), active_id, 0, request_focus_main, can_input);
+            let out_b = self.render_term_pane(ui, rect_b, secondary_id, 1, false, can_input);
+            term_cols = out_a.cols;
+            term_rows = out_a.rows;
+            scrollback = out_a.scrollback;
+            screen_empty = out_a.screen_empty;
+            if out_a.clicked && active_id == secondary_id { self.focus_terminal_once = true; }
+            if out_b.clicked && secondary_id != active_id {
+                self.active_session = Some(secondary_id);
+                self.focus_terminal_once = true;
+            }
+            for (o, sid) in [(out_a, active_id), (out_b, secondary_id)] {
+                if sid == active_id {
+                    if let Some(t) = o.copy { copy_from_term = Some(t); }
+                    if o.paste { want_paste = true; }
+                }
+            }
+        } else {
+            let out = self.render_term_pane(ui, term_rect, active_id, 0, request_focus_main, can_input);
+            term_cols = out.cols;
+            term_rows = out.rows;
+            scrollback = out.scrollback;
+            screen_empty = out.screen_empty;
+            copy_from_term = out.copy;
+            want_paste = out.paste;
         }
         if let Some(text) = copy_from_term {
             if text.trim().is_empty() {
@@ -562,5 +648,85 @@ impl App {
         }
         let hint_y = c.y + 124.0;
         p.text(Pos2::new(c.x, hint_y), Align2::CENTER_CENTER, "支持多标签会话 · 本地 Shell 与 SSH 统一管理 · 每个会话独立 VT100 终端", font_regular(11.5), TEXT_4);
+    }
+}
+struct TermPaneOutcome {
+    cols: u16,
+    rows: u16,
+    scrollback: usize,
+    screen_empty: bool,
+    copy: Option<String>,
+    paste: bool,
+    clicked: bool,
+}
+
+impl App {
+    #[allow(clippy::too_many_arguments)]
+    fn render_term_pane(&mut self, ui: &mut Ui, rect: Rect, sid: u64, pane_idx: u8, request_focus: bool, can_input: bool) -> TermPaneOutcome {
+        let mut out = TermPaneOutcome { cols: 118, rows: 28, scrollback: 0, screen_empty: false, copy: None, paste: false, clicked: false };
+        if rect.height() <= 40.0 {
+            return out;
+        }
+        let Some(pos) = self.sessions.iter().position(|s| s.id == sid) else { return out };
+        let settings = self.data.settings.clone();
+        let theme = crate::terminal::terminal_theme(&settings.term_theme);
+        let cursor_on = if settings.cursor_blink {
+            ((ui.input(|i| i.time) * 1.4) as i64) % 2 == 0
+        } else {
+            true
+        };
+        let mut term_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("terminal_host", sid, pane_idx))
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        term_ui.set_clip_rect(rect);
+        let session = &mut self.sessions[pos];
+        let result = crate::terminal::render_terminal(
+            &mut term_ui,
+            ("terminal_view", sid, pane_idx),
+            &mut session.terminal,
+            &theme,
+            settings.term_font_size,
+            cursor_on,
+        );
+        out.cols = result.cols;
+        out.rows = result.rows;
+        out.scrollback = session.terminal.scrollback;
+        out.screen_empty = session.terminal.visible_text().trim().is_empty();
+        if let Some((cols, rows)) = result.size_changed {
+            if session.status == SessionStatus::Connected {
+                session.send_resize(cols, rows);
+            }
+        }
+        if request_focus {
+            term_ui.memory_mut(|m| m.request_focus(result.response.id));
+        }
+        if result.response.clicked() {
+            out.clicked = true;
+            term_ui.memory_mut(|m| m.request_focus(result.response.id));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        let has_focus = term_ui.memory(|m| m.has_focus(result.response.id));
+        if can_input && has_focus && session.status == SessionStatus::Connected {
+            let (copy_sc, paste_sc) = ui.ctx().input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::C),
+                    i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::V),
+                )
+            });
+            if copy_sc {
+                out.copy = Some(session.terminal.visible_text());
+            } else if paste_sc {
+                out.paste = true;
+            } else {
+                let bytes = crate::terminal::terminal_input_from_events(ui.ctx());
+                if !bytes.is_empty() {
+                    session.send_input(&bytes);
+                }
+            }
+        }
+        out
     }
 }

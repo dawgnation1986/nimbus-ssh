@@ -1,5 +1,5 @@
 use crate::models::*;
-use crate::remote_ops::{DockerContainer, ServiceInfo};
+use crate::remote_ops::{DockerContainer, DockerResource, GitSnapshot, ServiceInfo, TimerInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NoticeKind {
@@ -126,5 +126,36 @@ pub enum AppEvent {
     Notice {
         message: String,
         kind: NoticeKind,
+    },
+    SftpPreview {
+        request_id: u64,
+        session_id: u64,
+        path: String,
+        name: String,
+        data: Option<Vec<u8>>,
+        error: Option<String>,
+    },
+    TimersData {
+        session_id: u64,
+        timers: Vec<TimerInfo>,
+        error: Option<String>,
+    },
+    DockerResourcesData {
+        session_id: u64,
+        images: Vec<DockerResource>,
+        volumes: Vec<DockerResource>,
+        networks: Vec<DockerResource>,
+        error: Option<String>,
+    },
+    GitData {
+        session_id: u64,
+        data: Result<GitSnapshot, String>,
+    },
+    GitDiffData {
+        request_id: u64,
+        session_id: u64,
+        path: String,
+        content: Option<String>,
+        error: Option<String>,
     },
 }

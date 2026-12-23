@@ -124,9 +124,6 @@ impl App {
             self.services = ServicesState { session_id: chosen, ..Default::default() };
         }
         let Some(id) = self.services.session_id else { return };
-        if self.services.loaded || self.services.loading {
-            return;
-        }
         let Some(handle) = self
             .sessions
             .iter()
@@ -136,9 +133,34 @@ impl App {
         else {
             return;
         };
-        self.services.loading = true;
-        self.services.error = None;
-        ssh::fetch_services(self.rt.handle(), handle, id, self.events_tx.clone(), self.ctx.clone());
+        if !self.services.loaded && !self.services.loading {
+            self.services.loading = true;
+            self.services.error = None;
+            ssh::fetch_services(self.rt.handle(), handle.clone(), id, self.events_tx.clone(), self.ctx.clone());
+        }
+        if self.services.tab == 1 && !self.services.timers_loaded && !self.services.timers_loading {
+            self.services.timers_loading = true;
+            self.services.timers_error = None;
+            ssh::fetch_timers(self.rt.handle(), handle, id, self.events_tx.clone(), self.ctx.clone());
+        }
+    }
+
+    /// 通过 LogViewer 展示任意远端命令输出（systemctl status / cat unit 等）。
+    pub fn open_service_command(&mut self, session_id: u64, title: String, subtitle: String, command: String) {
+        let Some(handle) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.shared.as_ref())
+            .and_then(|sh| sh.handle())
+        else {
+            self.toast(NoticeKind::Error, "SSH 会话已断开，无法读取服务信息");
+            return;
+        };
+        self.log_req_seq += 1;
+        let req = self.log_req_seq;
+        self.modal = Some(Modal::LogViewer { request_id: req, title, subtitle, content: None, error: None });
+        ssh::fetch_command_log(&self.rt.handle(), handle, req, command, 15, self.events_tx.clone(), self.ctx.clone());
     }
 
     pub fn open_service_logs(&mut self, session_id: u64, unit: String) {
@@ -214,6 +236,9 @@ impl App {
             self.services.loading = false;
             self.services.error = None;
             self.services.pending = None;
+            self.services.timers_loaded = false;
+            self.services.timers_loading = false;
+            self.services.timers_error = None;
             self.sync_services();
         }
         if let Some(id) = switch_to {
@@ -254,6 +279,28 @@ impl App {
             .and_then(|id| ssh_sessions.iter().find(|s| s.0 == id))
             .map(|s| s.2.clone())
             .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if widgets::chip(ui, &format!("服务  {}", self.services.items.len()), self.services.tab == 0).clicked() {
+                self.services.tab = 0;
+            }
+            if widgets::chip(ui, &format!("定时器  {}", self.services.timers.len()), self.services.tab == 1).clicked() {
+                self.services.tab = 1;
+                self.services.timers_loaded = false;
+                self.services.timers_loading = false;
+                self.sync_services();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::text(ui, "systemd · enable / disable / cat / status / timers", 11.2, TEXT_4);
+            });
+        });
+        ui.add_space(10.0);
+
+        if self.services.tab == 1 {
+            self.render_timers_tab(ui, &session_ep);
+            return;
+        }
 
         if !self.services.loaded {
             if let Some(err) = self.services.error.clone() {
@@ -355,7 +402,7 @@ impl App {
         p.rect_filled(head, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, BG_MUTED);
         p.line_segment([Pos2::new(head.left(), head.bottom() - 0.5), Pos2::new(head.right(), head.bottom() - 0.5)], Stroke::new(1.0_f32, BORDER));
 
-        let actions_w = 4.0 * 52.0 + 3.0 * 6.0;
+        let actions_w = 8.0 * 52.0 + 7.0 * 6.0;
         let actions_left = card.right() - 16.0 - actions_w;
         let status_right = actions_left - 16.0;
         let status_left = status_right - 86.0;
@@ -374,6 +421,8 @@ impl App {
         let pending = self.services.pending.clone();
         let mut action: Option<(String, String)> = None;
         let mut log_req: Option<String> = None;
+        let mut detail_req: Option<String> = None;
+        let mut cat_req: Option<String> = None;
         let row_h = 52.0;
         let view_h = list_rect.height();
 
@@ -417,8 +466,8 @@ impl App {
                     rp.rect_filled(badge_rect, CornerRadius::same(4), badge_bg);
                     rp.text(badge_rect.center(), Align2::CENTER_CENTER, badge_text, font_medium(10.8), badge_fg);
 
-                    // 操作按钮：日志 / 启动 / 停止 / 重启（从左到右）
-                    let labels = ["日志", "启动", "停止", "重启"];
+                    // 操作按钮：日志 / 启动 / 停止 / 重启 / 启用 / 禁用 / 详情（从左到右）
+                    let labels = ["日志", "启动", "停止", "重启", "启用", "禁用", "详情", "Unit"];
                     for (i, label) in labels.iter().enumerate() {
                         let rect = Rect::from_center_size(
                             Pos2::new(actions_left + 26.0 + i as f32 * 58.0, rrect.center().y),
@@ -429,6 +478,10 @@ impl App {
                             1 => (pending.is_none() && !s.is_running(), MiniStyle::Neutral),
                             2 => (pending.is_none() && (s.is_running() || s.is_active()), MiniStyle::Danger),
                             3 => (pending.is_none() && (s.is_running() || s.is_active() || s.is_failed()), MiniStyle::Neutral),
+                            4 => (pending.is_none(), MiniStyle::Primary),
+                            5 => (pending.is_none(), MiniStyle::Neutral),
+                            6 => (pending.is_none(), MiniStyle::Neutral),
+                            7 => (pending.is_none(), MiniStyle::Neutral),
                             _ => (false, MiniStyle::Neutral),
                         };
                         if mini_btn(ui, rect, label, enabled, style, ("svc_btn", s.unit.as_str(), i)) {
@@ -437,6 +490,10 @@ impl App {
                                 1 => action = Some(("start".into(), s.unit.clone())),
                                 2 => action = Some(("stop".into(), s.unit.clone())),
                                 3 => action = Some(("restart".into(), s.unit.clone())),
+                                4 => action = Some(("enable".into(), s.unit.clone())),
+                                5 => action = Some(("disable".into(), s.unit.clone())),
+                                6 => detail_req = Some(s.unit.clone()),
+                                7 => cat_req = Some(s.unit.clone()),
                                 _ => {}
                             }
                         }
@@ -477,6 +534,18 @@ impl App {
                 self.open_service_logs(sid, unit);
             }
         }
+        if let Some(unit) = cat_req {
+            if let Some(sid) = self.services.session_id {
+                let cmd = format!("LC_ALL=C systemctl cat -- {} 2>&1", unit.replace('\'', "'\\''"));
+                self.open_service_command(sid, format!("Unit 文件 · {unit}"), "systemctl cat · 查看 unit 定义与 drop-in 覆盖".into(), cmd);
+            }
+        }
+        if let Some(unit) = detail_req {
+            if let Some(sid) = self.services.session_id {
+                let cmd = format!("LC_ALL=C systemctl status --no-pager --full -l -- {} 2>&1", unit.replace('\'', "'\\''"));
+                self.open_service_command(sid, format!("服务状态详情 · {unit}"), "systemctl status · 完整状态、主进程与最近日志".into(), cmd);
+            }
+        }
         if let Some((verb, unit)) = action {
             let Some(sid) = self.services.session_id else { return };
             let Some(handle) = self
@@ -493,10 +562,112 @@ impl App {
                 "start" => "启动",
                 "stop" => "停止",
                 "restart" => "重启",
+                "enable" => "启用（开机自启）",
+                "disable" => "禁用（取消开机自启）",
                 _ => "操作",
             };
             self.services.pending = Some(format!("{verb}:{unit}"));
             self.toast(NoticeKind::Info, format!("正在{label}服务 {unit}…"));
+            ssh::service_action(self.rt.handle(), handle, sid, unit, verb, self.events_tx.clone(), self.ctx.clone());
+        }
+    }
+
+    fn render_timers_tab(&mut self, ui: &mut Ui, session_ep: &str) {
+        if self.services.timers_loading && !self.services.timers_loaded {
+            ops_loading_card(ui, 360.0, "正在读取 systemd 定时器…", &format!("通过 SSH 在远端执行 systemctl list-timers · {session_ep}"));
+            return;
+        }
+        if let Some(err) = self.services.timers_error.clone() {
+            let retry = ops_error_card(ui, "无法读取 systemd 定时器", &err, "目标主机可能未运行 systemd timer 或 systemctl 权限不足。", "重试读取");
+            if retry {
+                self.services.timers_loaded = false;
+                self.services.timers_loading = false;
+                self.services.timers_error = None;
+                self.sync_services();
+            }
+            return;
+        }
+        let timers = self.services.timers.clone();
+        if timers.is_empty() {
+            let mut retry = false;
+            empty_card(ui, 300.0, ph::TIMER, "远端没有 systemd 定时器", "目标主机当前没有 .timer 单元。可以先用 systemctl 创建一个 timer 后再回来刷新。", |ui| {
+                if widgets::btn(ui, "重新读取", Some(ph::ARROW_CLOCKWISE), BtnKind::Secondary, BtnSize::Md, true).clicked() { retry = true; }
+            });
+            if retry {
+                self.services.timers_loaded = false;
+                self.services.timers_loading = false;
+                self.services.timers_error = None;
+                self.sync_services();
+            }
+            return;
+        }
+        let pending = self.services.pending.clone();
+        let w = ui.available_width();
+        let panel_h = (ui.ctx().screen_rect().height() - ui.cursor().top() - 24.0).clamp(360.0, 860.0);
+        let (card, _) = ui.allocate_exact_size(Vec2::new(w, panel_h), Sense::hover());
+        let p = ui.painter_at(card);
+        p.rect(card, CornerRadius::same(6), BG_CARD, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        let head_h = 34.0;
+        let head = Rect::from_min_size(card.min, Vec2::new(w, head_h));
+        p.rect_filled(head, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, BG_MUTED);
+        let actions_w = 4.0 * 52.0 + 3.0 * 6.0;
+        let actions_left = card.right() - 16.0 - actions_w;
+        p.text(Pos2::new(head.left() + 18.0, head.center().y), Align2::LEFT_CENTER, "定时器 / 触发单元", font_medium(11.0), TEXT_4);
+        p.text(Pos2::new(actions_left - 130.0, head.center().y), Align2::LEFT_CENTER, "下次 / 剩余", font_medium(11.0), TEXT_4);
+        p.text(Pos2::new(actions_left + actions_w * 0.5, head.center().y), Align2::CENTER_CENTER, "操作", font_medium(11.0), TEXT_4);
+        let list_rect = Rect::from_min_max(Pos2::new(card.left() + 1.0, head.bottom()), Pos2::new(card.right() - 1.0, card.bottom() - 1.0));
+        let mut list_ui = ui.new_child(UiBuilder::new().id_salt("timers_list_area").max_rect(list_rect).layout(Layout::top_down(Align::LEFT)));
+        list_ui.set_clip_rect(list_rect);
+        let mut action: Option<(String, String)> = None;
+        let mut detail: Option<String> = None;
+        egui::ScrollArea::vertical().id_salt("timers_scroll").auto_shrink([false, false]).show(&mut list_ui, |ui| {
+            for (idx, t) in timers.iter().enumerate() {
+                let (rrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::hover());
+                let rp = ui.painter_at(rrect);
+                if idx % 2 == 1 { rp.rect_filled(rrect, CornerRadius::same(0), alpha(BG_MUTED, 130)); }
+                if idx > 0 { rp.line_segment([Pos2::new(rrect.left() + 14.0, rrect.top()), Pos2::new(rrect.right() - 14.0, rrect.top())], Stroke::new(1.0_f32, alpha(BORDER, 160))); }
+                let unit_max = (actions_left - 280.0).max(160.0);
+                rp.text(Pos2::new(rrect.left() + 18.0, rrect.center().y - 8.0), Align2::LEFT_CENTER, crate::shell::truncate_text(ui, &t.unit, font_medium(12.6), unit_max), font_medium(12.6), TEXT);
+                rp.text(Pos2::new(rrect.left() + 18.0, rrect.center().y + 9.0), Align2::LEFT_CENTER, crate::shell::truncate_text(ui, &format!("触发 → {}", t.activates), font_regular(11.0), unit_max), font_regular(11.0), TEXT_3);
+                let sched = if t.left.is_empty() { t.next.clone() } else { format!("{}  ·  {}", t.next, t.left) };
+                rp.text(Pos2::new(actions_left - 130.0, rrect.center().y), Align2::LEFT_CENTER, crate::shell::truncate_text(ui, &sched, font_mono(11.0), 240.0), font_mono(11.0), TEXT_2);
+                let labels = ["状态", "启动", "停止", "详情"];
+                for (i, label) in labels.iter().enumerate() {
+                    let rect = Rect::from_center_size(Pos2::new(actions_left + 26.0 + i as f32 * 58.0, rrect.center().y), Vec2::new(52.0, 26.0));
+                    let (enabled, style) = match i {
+                        0 => (pending.is_none(), MiniStyle::Neutral),
+                        1 => (pending.is_none(), MiniStyle::Primary),
+                        2 => (pending.is_none(), MiniStyle::Danger),
+                        3 => (pending.is_none(), MiniStyle::Neutral),
+                        _ => (false, MiniStyle::Neutral),
+                    };
+                    if mini_btn(ui, rect, label, enabled, style, ("timer_btn", t.unit.as_str(), i)) {
+                        match i {
+                            0 => detail = Some(t.activates.clone()),
+                            1 => action = Some(("start".into(), t.unit.clone())),
+                            2 => action = Some(("stop".into(), t.unit.clone())),
+                            3 => detail = Some(t.unit.clone()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(unit) = detail {
+            if let Some(sid) = self.services.session_id {
+                let cmd = format!("LC_ALL=C systemctl status --no-pager --full -l -- {} 2>&1", unit.replace('\'', "'\\''"));
+                self.open_service_command(sid, format!("定时器／触发单元详情 · {unit}"), "systemctl status".into(), cmd);
+            }
+        }
+        if let Some((verb, unit)) = action {
+            let Some(sid) = self.services.session_id else { return };
+            let Some(handle) = self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle()) else {
+                self.toast(NoticeKind::Error, "SSH 会话已断开");
+                return;
+            };
+            let label = if verb == "start" { "启动" } else { "停止" };
+            self.services.pending = Some(format!("{verb}:{unit}"));
+            self.toast(NoticeKind::Info, format!("正在{label}定时器 {unit}…"));
             ssh::service_action(self.rt.handle(), handle, sid, unit, verb, self.events_tx.clone(), self.ctx.clone());
         }
     }
@@ -509,9 +680,6 @@ impl App {
             self.docker = DockerState { session_id: chosen, ..Default::default() };
         }
         let Some(id) = self.docker.session_id else { return };
-        if self.docker.loaded || self.docker.loading {
-            return;
-        }
         let Some(handle) = self
             .sessions
             .iter()
@@ -521,9 +689,32 @@ impl App {
         else {
             return;
         };
-        self.docker.loading = true;
-        self.docker.error = None;
-        ssh::fetch_docker(self.rt.handle(), handle, id, self.events_tx.clone(), self.ctx.clone());
+        if !self.docker.loaded && !self.docker.loading {
+            self.docker.loading = true;
+            self.docker.error = None;
+            ssh::fetch_docker(self.rt.handle(), handle.clone(), id, self.events_tx.clone(), self.ctx.clone());
+        }
+        if self.docker.loaded && !self.docker.resources_loaded && !self.docker.resources_loading {
+            self.docker.resources_loading = true;
+            ssh::fetch_docker_resources(self.rt.handle(), handle, id, self.events_tx.clone(), self.ctx.clone());
+        }
+    }
+
+    pub fn open_docker_command(&mut self, session_id: u64, title: String, subtitle: String, command: String) {
+        let Some(handle) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.shared.as_ref())
+            .and_then(|sh| sh.handle())
+        else {
+            self.toast(NoticeKind::Error, "SSH 会话已断开，无法执行 Docker 命令");
+            return;
+        };
+        self.log_req_seq += 1;
+        let req = self.log_req_seq;
+        self.modal = Some(Modal::LogViewer { request_id: req, title, subtitle, content: None, error: None });
+        ssh::fetch_command_log(&self.rt.handle(), handle, req, command, 20, self.events_tx.clone(), self.ctx.clone());
     }
 
     pub fn open_docker_logs(&mut self, session_id: u64, container_id: String, container_name: String) {
@@ -599,6 +790,8 @@ impl App {
             self.docker.loading = false;
             self.docker.error = None;
             self.docker.pending = None;
+            self.docker.resources_loaded = false;
+            self.docker.resources_loading = false;
             self.sync_docker();
         }
         if let Some(id) = switch_to {
@@ -639,6 +832,34 @@ impl App {
             .and_then(|id| ssh_sessions.iter().find(|s| s.0 == id))
             .map(|s| s.2.clone())
             .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (tab, label, count) in [
+                (0usize, "容器", self.docker.items.len()),
+                (1, "镜像", self.docker.images.len()),
+                (2, "卷", self.docker.volumes.len()),
+                (3, "网络", self.docker.networks.len()),
+                (4, "清理", 0),
+            ] {
+                let txt = if tab == 4 { label.to_string() } else { format!("{label}  {count}") };
+                if widgets::chip(ui, &txt, self.docker.tab == tab).clicked() {
+                    self.docker.tab = tab;
+                    if tab > 0 && !self.docker.resources_loaded && !self.docker.resources_loading {
+                        self.sync_docker();
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::text(ui, "docker ps / images / volume / network / prune", 11.2, TEXT_4);
+            });
+        });
+        ui.add_space(10.0);
+
+        if self.docker.tab > 0 {
+            self.render_docker_resources_tab(ui, &session_ep);
+            return;
+        }
 
         if !self.docker.loaded {
             if let Some(err) = self.docker.error.clone() {
@@ -750,7 +971,7 @@ impl App {
         p.rect_filled(head, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, BG_MUTED);
         p.line_segment([Pos2::new(head.left(), head.bottom() - 0.5), Pos2::new(head.right(), head.bottom() - 0.5)], Stroke::new(1.0_f32, BORDER));
 
-        let actions_w = 4.0 * 52.0 + 3.0 * 6.0;
+        let actions_w = 7.0 * 52.0 + 6.0 * 6.0;
         let actions_left = card.right() - 16.0 - actions_w;
         let status_right = actions_left - 16.0;
         let status_left = status_right - 150.0;
@@ -769,6 +990,8 @@ impl App {
         let pending = self.docker.pending.clone();
         let mut action: Option<(String, String, String)> = None;
         let mut log_req: Option<(String, String)> = None;
+        let mut exec_req: Option<(String, String)> = None;
+        let mut inspect_req: Option<(String, String)> = None;
         let row_h = 56.0;
 
         egui::ScrollArea::vertical()
@@ -815,7 +1038,7 @@ impl App {
                     let st = crate::shell::truncate_text(ui, &c.status, font_regular(10.2), 142.0);
                     rp.text(Pos2::new(cx, rrect.center().y + 12.0), Align2::CENTER_CENTER, st, font_regular(10.2), TEXT_4);
 
-                    let labels = ["日志", "启动", "停止", "重启"];
+                    let labels = ["日志", "启动", "停止", "重启", "终端", "命令", "Inspect"];
                     for (i, label) in labels.iter().enumerate() {
                         let rect = Rect::from_center_size(
                             Pos2::new(actions_left + 26.0 + i as f32 * 58.0, rrect.center().y),
@@ -826,6 +1049,9 @@ impl App {
                             1 => (pending.is_none() && !c.is_running() && !c.state.eq_ignore_ascii_case("paused"), MiniStyle::Neutral),
                             2 => (pending.is_none() && (c.is_running() || c.state.eq_ignore_ascii_case("paused")), MiniStyle::Danger),
                             3 => (pending.is_none(), MiniStyle::Neutral),
+                            4 => (pending.is_none() && c.is_running(), MiniStyle::Primary),
+                            5 => (pending.is_none() && c.is_running(), MiniStyle::Neutral),
+                            6 => (pending.is_none(), MiniStyle::Neutral),
                             _ => (false, MiniStyle::Neutral),
                         };
                         if mini_btn(ui, rect, label, enabled, style, ("docker_btn", c.name.as_str(), i)) {
@@ -834,6 +1060,9 @@ impl App {
                                 1 => action = Some(("start".into(), c.id.clone(), c.name.clone())),
                                 2 => action = Some(("stop".into(), c.id.clone(), c.name.clone())),
                                 3 => action = Some(("restart".into(), c.id.clone(), c.name.clone())),
+                                4 => action = Some(("__exec_terminal".into(), c.id.clone(), c.name.clone())),
+                                5 => exec_req = Some((c.id.clone(), c.name.clone())),
+                                6 => inspect_req = Some((c.id.clone(), c.name.clone())),
                                 _ => {}
                             }
                         }
@@ -860,12 +1089,27 @@ impl App {
             TEXT_4,
         );
 
+        if let Some((cid, name)) = exec_req {
+            self.modal = Some(Modal::DockerExec { container_id: cid, container_name: name, command: String::new(), error: None });
+        }
+        if let Some((cid, name)) = inspect_req {
+            if let Some(sid) = self.docker.session_id {
+                let cmd = format!("docker inspect {} 2>&1", cid.replace('\'', "'\\''"));
+                self.open_docker_command(sid, format!("docker inspect · {name}"), "完整容器配置、网络、挂载与状态（JSON）".into(), cmd);
+            }
+        }
         if let Some((cid, name)) = log_req {
             if let Some(sid) = self.docker.session_id {
                 self.open_docker_logs(sid, cid, name);
             }
         }
         if let Some((verb, cid, name)) = action {
+            if verb == "__exec_terminal" {
+                if let Some(sid) = self.docker.session_id {
+                    self.enter_container_terminal(sid, &cid, &name);
+                }
+                return;
+            }
             let Some(sid) = self.docker.session_id else { return };
             let Some(handle) = self
                 .sessions
@@ -887,5 +1131,104 @@ impl App {
             self.toast(NoticeKind::Info, format!("正在{label}容器 {name}…"));
             ssh::docker_action(self.rt.handle(), handle, sid, cid, name, verb, self.events_tx.clone(), self.ctx.clone());
         }
+    }
+
+
+    fn enter_container_terminal(&mut self, sid: u64, cid: &str, name: &str) {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) else {
+            self.toast(NoticeKind::Error, "SSH 会话已断开");
+            return;
+        };
+        if !sess.is_connected() {
+            self.toast(NoticeKind::Error, "SSH 会话尚未连接，无法打开容器终端");
+            return;
+        }
+        sess.send_input(format!("docker exec -it {} sh\r", cid).as_bytes());
+        self.active_session = Some(sid);
+        self.page = Page::Terminal;
+        self.focus_terminal_once = true;
+        self.toast(NoticeKind::Info, format!("已向会话发送 docker exec -it {cid} sh，进入容器「{name}」；输入 exit 可退出容器"));
+    }
+
+    fn render_docker_resources_tab(&mut self, ui: &mut Ui, session_ep: &str) {
+        if !self.docker.resources_loaded {
+            if let Some(err) = self.docker.error.clone() {
+                let retry = ops_error_card(ui, "无法读取 Docker 资源", &friendly_docker_error(&err), "需要远端 Docker daemon 可用且当前 SSH 用户有权限访问。", "重试读取");
+                if retry {
+                    self.docker.error = None;
+                    self.docker.resources_loading = false;
+                    self.sync_docker();
+                }
+            } else {
+                ops_loading_card(ui, 320.0, "正在读取 Docker 资源列表…", &format!("docker images / volume ls / network ls · {session_ep}"));
+            }
+            return;
+        }
+        if self.docker.tab == 4 {
+            let w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 250.0), Sense::hover());
+            let p = ui.painter_at(rect);
+            p.rect(rect, CornerRadius::same(6), BG_CARD, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+            p.text(Pos2::new(rect.left() + 20.0, rect.top() + 26.0), Align2::LEFT_CENTER, "Docker 清理", font_medium(13.5), TEXT);
+            p.text(Pos2::new(rect.left() + 20.0, rect.top() + 48.0), Align2::LEFT_CENTER, "清理操作不可撤销；只会删除 Docker 标记为可回收的未使用资源，请确认后执行。", font_regular(11.5), TEXT_3);
+            let pending = self.docker.pending.clone();
+            let mut prune: Option<(&str, &str, &str)> = None;
+            for (i, (key, label, desc)) in [
+                ("container", "清理已停止容器", "docker container prune -f · 删除所有非运行状态容器"),
+                ("image", "清理悬空镜像", "docker image prune -f · 删除无标签悬空镜像层"),
+                ("volume", "清理未使用卷", "docker volume prune -f · 删除未被容器使用的卷（数据不可恢复）"),
+                ("network", "清理未使用网络", "docker network prune -f · 删除未被容器使用的自定义网络"),
+            ].iter().enumerate() {
+                let bx = rect.left() + 20.0 + (i % 2) as f32 * ((w - 40.0) / 2.0 + 8.0) - (i % 2) as f32 * 8.0;
+                let by = rect.top() + 74.0 + (i / 2) as f32 * 66.0;
+                let br = Rect::from_min_size(Pos2::new(bx + 190.0, by), Vec2::new(118.0, 30.0));
+                p.text(Pos2::new(bx, by + 8.0), Align2::LEFT_CENTER, *label, font_medium(12.2), TEXT);
+                p.text(Pos2::new(bx, by + 26.0), Align2::LEFT_CENTER, *desc, font_regular(10.4), TEXT_4);
+                let is_pending = pending.as_deref().map(|v| v.starts_with(key)).unwrap_or(false);
+                let enabled = pending.is_none();
+                if mini_btn(ui, br, if is_pending { "清理中..." } else { "执行清理" }, enabled, MiniStyle::Danger, ("docker_prune", *key)) {
+                    prune = Some((*key, *label, match *key { "container" => "docker container prune -f 2>&1", "image" => "docker image prune -f 2>&1", "volume" => "docker volume prune -f 2>&1", _ => "docker network prune -f 2>&1" }));
+                }
+            }
+            if let Some((key, label, cmd)) = prune {
+                if let (Some(sid), Some(handle)) = (self.docker.session_id, self.docker.session_id.and_then(|sid| self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.shared.as_ref()).and_then(|sh| sh.handle()))) {
+                    self.docker.pending = Some(format!("{key}:prune"));
+                    self.toast(NoticeKind::Info, format!("正在执行：{label}…"));
+                    ssh::run_remote_action(&self.rt.handle(), handle, sid, "docker", cmd.to_string(), format!("{label}完成"), 60, self.events_tx.clone(), self.ctx.clone());
+                }
+            }
+            return;
+        }
+        let (title, rows): (&str, Vec<DockerResource>) = match self.docker.tab {
+            1 => ("镜像", self.docker.images.clone()),
+            2 => ("卷", self.docker.volumes.clone()),
+            _ => ("网络", self.docker.networks.clone()),
+        };
+        let w = ui.available_width();
+        let h = (ui.ctx().screen_rect().height() - ui.cursor().top() - 24.0).clamp(300.0, 820.0);
+        let (card, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let p = ui.painter_at(card);
+        p.rect(card, CornerRadius::same(6), BG_CARD, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+        let head = Rect::from_min_size(card.min, Vec2::new(w, 34.0));
+        p.rect_filled(head, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, BG_MUTED);
+        p.text(Pos2::new(head.left() + 18.0, head.center().y), Align2::LEFT_CENTER, format!("{title}  ·  {} 项", rows.len()), font_medium(11.2), TEXT_4);
+        if rows.is_empty() {
+            p.text(card.center(), Align2::CENTER_CENTER, format!("远端没有 Docker {title}"), font_regular(12.5), TEXT_3);
+            return;
+        }
+        let list_rect = Rect::from_min_max(Pos2::new(card.left() + 1.0, head.bottom()), Pos2::new(card.right() - 1.0, card.bottom() - 1.0));
+        let mut list_ui = ui.new_child(UiBuilder::new().id_salt(("docker_res", self.docker.tab)).max_rect(list_rect).layout(Layout::top_down(Align::LEFT)));
+        list_ui.set_clip_rect(list_rect);
+        egui::ScrollArea::vertical().id_salt(("docker_res_scroll", self.docker.tab)).auto_shrink([false, false]).show(&mut list_ui, |ui| {
+            for (idx, r) in rows.iter().enumerate() {
+                let (rrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+                let rp = ui.painter_at(rrect);
+                if idx % 2 == 1 { rp.rect_filled(rrect, CornerRadius::same(0), alpha(BG_MUTED, 130)); }
+                if idx > 0 { rp.line_segment([Pos2::new(rrect.left() + 14.0, rrect.top()), Pos2::new(rrect.right() - 14.0, rrect.top())], Stroke::new(1.0_f32, alpha(BORDER, 160))); }
+                let name = if r.name == r.id { r.id.clone() } else { format!("{}  ·  {}", r.name, if r.id.len() > 16 { &r.id[..16] } else { &r.id }) };
+                rp.text(Pos2::new(rrect.left() + 18.0, rrect.center().y), Align2::LEFT_CENTER, crate::shell::truncate_text(ui, &name, font_medium(12.2), w * 0.55), font_medium(12.2), TEXT);
+                rp.text(Pos2::new(rrect.right() - 16.0, rrect.center().y), Align2::RIGHT_CENTER, crate::shell::truncate_text(ui, &format!("{}  {}", r.size, r.extra), font_mono(11.0), w * 0.38), font_mono(11.0), TEXT_3);
+            }
+        });
     }
 }

@@ -163,6 +163,55 @@ pub fn friendly_docker_error(raw: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TimerInfo {
+    pub unit: String,
+    pub activates: String,
+    pub next: String,
+    pub left: String,
+    pub last: String,
+    pub passed: String,
+}
+
+impl TimerInfo {
+    pub fn badge(&self) -> (&'static str, eframe::egui::Color32, eframe::egui::Color32) {
+        use crate::theme::*;
+        let active = self.activates.trim().is_empty() || self.left.contains("left") || self.left.contains("等待");
+        if active { ("已排程", BLUE_DARK, BLUE_SOFT) } else { ("—", TEXT_3, BG_MUTED_2) }
+    }
+}
+
+pub fn parse_timers(output: &str) -> Vec<TimerInfo> {
+    let mut out = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("NEXT") || line.starts_with("LIST") || line.starts_with("0 timers") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let unit = parts[parts.len() - 2].to_string();
+        let activates = parts[parts.len() - 1].to_string();
+        if !unit.contains(".timer") && !activates.contains(".service") {
+            continue;
+        }
+        let mid = &parts[..parts.len() - 2];
+        let left_idx = mid.iter().position(|p| *p == "left" || p.to_lowercase().contains("left"));
+        let (next, left) = if let Some(i) = left_idx {
+            let ltxt = if i > 0 { format!("{} {}", mid[i - 1], mid[i]) } else { mid[i].to_string() };
+            (mid[..i.saturating_sub(1)].join(" "), ltxt)
+        } else {
+            (mid.join(" "), String::new())
+        };
+        out.push(TimerInfo { unit, activates, next, left, last: String::new(), passed: String::new() });
+        if out.len() >= 200 { break; }
+    }
+    out.sort_by(|a, b| a.unit.cmp(&b.unit));
+    out
+}
+
 #[derive(Default)]
 pub struct ServicesState {
     pub session_id: Option<u64>,
@@ -174,6 +223,20 @@ pub struct ServicesState {
     pub filter: String,
     /// 正在执行的操作（"start:unit.service" 等）
     pub pending: Option<String>,
+    /// 0 = 服务，1 = 定时器
+    pub tab: usize,
+    pub timers: Vec<TimerInfo>,
+    pub timers_loaded: bool,
+    pub timers_loading: bool,
+    pub timers_error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DockerResource {
+    pub id: String,
+    pub name: String,
+    pub extra: String,
+    pub size: String,
 }
 
 #[derive(Default)]
@@ -186,4 +249,79 @@ pub struct DockerState {
     pub search: String,
     pub filter: String,
     pub pending: Option<String>,
+    /// 0 = 容器，1 = 镜像，2 = 卷，3 = 网络
+    pub tab: usize,
+    pub images: Vec<DockerResource>,
+    pub volumes: Vec<DockerResource>,
+    pub networks: Vec<DockerResource>,
+    pub resources_loaded: bool,
+    pub resources_loading: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitFile {
+    pub status: String,
+    pub path: String,
+    pub staged: bool,
+    pub untracked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitCommit {
+    pub hash: String,
+    pub author: String,
+    pub when: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitSnapshot {
+    pub branch: String,
+    pub ahead: String,
+    pub behind: String,
+    pub files: Vec<GitFile>,
+    pub commits: Vec<GitCommit>,
+    pub root: String,
+}
+
+pub fn parse_git_status(branch_line: &str, porcelain: &str, log: &str) -> GitSnapshot {
+    let mut snap = GitSnapshot::default();
+    let b = branch_line.trim();
+    if let Some(rest) = b.strip_prefix("## ") {
+        let mut parts = rest.split("...");
+        snap.branch = parts.next().unwrap_or("HEAD").trim().to_string();
+        let track = parts.next().unwrap_or("");
+        for seg in track.split(|c: char| c == ' ' || c == ',') {
+            if let Some(n) = seg.strip_prefix("ahead ") { snap.ahead = n.trim().to_string(); }
+            if let Some(n) = seg.strip_prefix("behind ") { snap.behind = n.trim().to_string(); }
+        }
+    }
+    for line in porcelain.lines() {
+        if line.starts_with("## ") || line.trim().is_empty() { continue; }
+        let bytes = line.as_bytes();
+        if bytes.len() < 3 { continue; }
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path = line[3..].trim().to_string();
+        let path = if let Some((_, to)) = path.split_once(" -> ") { to.to_string() } else { path };
+        let status = if x == '?' { "未跟踪".to_string() }
+            else if x == 'A' { "新增".to_string() }
+            else if x == 'D' || y == 'D' { "删除".to_string() }
+            else if x == 'R' { "重命名".to_string() }
+            else if x == 'M' || y == 'M' { "修改".to_string() }
+            else { format!("{}{}", x, y).trim().to_string() };
+        snap.files.push(GitFile {
+            status,
+            path,
+            staged: x != ' ' && x != '?',
+            untracked: x == '?',
+        });
+    }
+    for line in log.lines() {
+        let p: Vec<&str> = line.splitn(4, '\t').collect();
+        if p.len() == 4 {
+            snap.commits.push(GitCommit { hash: p[0].to_string(), author: p[1].to_string(), when: p[2].to_string(), subject: p[3].to_string() });
+        }
+    }
+    snap
 }
