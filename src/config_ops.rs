@@ -1,0 +1,321 @@
+use crate::app::*;
+use crate::events::NoticeKind;
+use crate::models::*;
+use crate::store::shellexpand_home;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+impl App {
+    pub fn refresh_known_hosts(&mut self) {
+        self.known_hosts = self.store.known_hosts();
+    }
+
+    pub fn forget_known_host(&mut self, endpoint: &str) {
+        let mut map = self.store.known_hosts();
+        if map.remove(endpoint).is_some() {
+            self.store.save_known_hosts(&map);
+            self.known_hosts = map;
+            self.add_activity("hostkey", "移除主机指纹", endpoint);
+            self.save();
+            self.toast(NoticeKind::Success, format!("已移除主机指纹：{endpoint}"));
+        }
+    }
+
+    /// 导出配置备份（自动去除密码与私钥口令），返回备份文件路径。
+    pub fn export_config_backup(&mut self) {
+        match self.store.export_config(&self.data) {
+            Ok(path) => {
+                let disp = path.to_string_lossy().to_string();
+                self.add_activity("config", "导出配置备份", &disp);
+                self.save();
+                self.last_backup = Some(disp.clone());
+                self.toast(NoticeKind::Success, format!("配置已导出：{disp}"));
+            }
+            Err(e) => self.toast(NoticeKind::Error, format!("导出配置失败：{e}")),
+        }
+    }
+
+    /// 从 JSON 备份合并主机、隧道与代码片段；不覆盖当前界面设置。
+    pub fn import_config_backup(&mut self, raw_path: &str) -> Result<(usize, usize, usize), String> {
+        let raw = raw_path.trim();
+        if raw.is_empty() {
+            return Err("请填写配置备份文件的路径".into());
+        }
+        let path = PathBuf::from(shellexpand_home(raw));
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("无法读取文件：{e}"))?;
+        let imported: AppData = serde_json::from_str(&text).map_err(|e| format!("不是有效的 Nimbus 配置备份：{e}"))?;
+        let (mut host_n, mut tunnel_n, mut snippet_n) = (0usize, 0usize, 0usize);
+
+        for host in imported.hosts {
+            let mut incoming = host;
+            if incoming.id.trim().is_empty() {
+                incoming.id = format!("host-{}-{}", now_ts(), host_n + 1);
+            }
+            if let Some(existing) = self.data.hosts.iter_mut().find(|h| h.id == incoming.id) {
+                let keep_password = incoming.password.is_none().then(|| existing.password.clone()).flatten();
+                let keep_passphrase = incoming.passphrase.is_none().then(|| existing.passphrase.clone()).flatten();
+                let keep_remember = existing.remember_secret;
+                *existing = incoming;
+                if existing.password.is_none() {
+                    existing.password = keep_password;
+                }
+                if existing.passphrase.is_none() {
+                    existing.passphrase = keep_passphrase;
+                }
+                existing.remember_secret = existing.remember_secret || keep_remember;
+            } else {
+                self.data.hosts.push(incoming);
+            }
+            host_n += 1;
+        }
+        for tunnel in imported.tunnels {
+            if let Some(existing) = self.data.tunnels.iter_mut().find(|t| t.id == tunnel.id) {
+                *existing = tunnel;
+            } else {
+                self.data.tunnels.push(tunnel);
+            }
+            tunnel_n += 1;
+        }
+        for snippet in imported.snippets {
+            if let Some(existing) = self.data.snippets.iter_mut().find(|s| s.id == snippet.id) {
+                *existing = snippet;
+            } else {
+                self.data.snippets.push(snippet);
+            }
+            snippet_n += 1;
+        }
+        let summary = format!("导入配置：{host_n} 台主机、{tunnel_n} 条隧道、{snippet_n} 个片段");
+        self.add_activity("config", "导入配置备份", &summary);
+        self.save();
+        Ok((host_n, tunnel_n, snippet_n))
+    }
+
+    /// 把主机资产导出为 OpenSSH 客户端配置（不含密码 / 口令），返回（主机数，写入路径）。
+    pub fn export_ssh_config(&mut self, raw_path: &str, ids: &[String]) -> Result<(usize, String), String> {
+        let raw = raw_path.trim();
+        if raw.is_empty() {
+            return Err("请填写要导出的配置文件路径".into());
+        }
+        if self.data.hosts.is_empty() {
+            return Err("当前没有主机资产可导出".into());
+        }
+        let selected: Vec<HostProfile> = if ids.is_empty() {
+            self.data.hosts.clone()
+        } else {
+            self.data
+                .hosts
+                .iter()
+                .filter(|h| ids.iter().any(|id| id == &h.id))
+                .cloned()
+                .collect()
+        };
+        if selected.is_empty() {
+            return Err("所选主机不存在，没有可导出的主机".into());
+        }
+        let path = PathBuf::from(shellexpand_home(raw));
+        if path.is_dir() {
+            return Err("目标路径是一个目录，请填写完整的文件名（例如 ~/.ssh/nimbus_config）".into());
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录：{e}"))?;
+            }
+        }
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(format!("# Generated by Nimbus SSH {}", env!("CARGO_PKG_VERSION")));
+        lines.push("# 仅包含连接配置，不包含密码与私钥口令。".to_string());
+        lines.push(String::new());
+        let mut used_aliases: Vec<String> = Vec::new();
+        let mut exported = 0usize;
+        for host in &selected {
+            let cleaned: String = host
+                .name
+                .trim()
+                .chars()
+                .map(|c| if c.is_whitespace() { '-' } else { c })
+                .filter(|c| !matches!(c, '*' | '?' | '!' | '"' | '\''))
+                .collect();
+            let base = if cleaned.is_empty() { format!("nimbus-{}", host.id) } else { cleaned };
+            let mut alias = base.clone();
+            let mut suffix = 2usize;
+            while used_aliases.iter().any(|a| a == &alias) {
+                alias = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            used_aliases.push(alias.clone());
+            lines.push(format!("Host {alias}"));
+            lines.push(format!("    HostName {}", host.host.trim()));
+            lines.push(format!("    User {}", host.username.trim()));
+            lines.push(format!("    Port {}", host.port));
+            if host.auth == AuthMethod::PrivateKey {
+                if let Some(kp) = host.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    lines.push(format!("    IdentityFile {kp}"));
+                }
+            }
+            lines.push(String::new());
+            exported += 1;
+        }
+        let text = format!("{}\n", lines.join("\n").trim_end());
+        std::fs::write(&path, text).map_err(|e| format!("无法写入配置文件：{e}"))?;
+        crate::store::restrict_permissions(&path);
+        let disp = path.to_string_lossy().to_string();
+        let summary = format!("导出 {exported} 台主机到 {disp}");
+        self.add_activity("config", "导出 SSH 配置", &summary);
+        self.save();
+        Ok((exported, disp))
+    }
+
+    /// 解析并导入 OpenSSH `~/.ssh/config` 中的主机定义，返回（导入数，跳过数）。
+    pub fn import_ssh_config(&mut self, raw_path: &str) -> Result<(usize, usize), String> {
+        let raw = raw_path.trim();
+        if raw.is_empty() {
+            return Err("请填写 SSH 配置文件的路径".into());
+        }
+        let path = PathBuf::from(shellexpand_home(raw));
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("无法读取 SSH 配置：{e}"))?;
+        let parsed = parse_ssh_config(&text, &self.data.settings, raw);
+        if parsed.is_empty() {
+            return Err("未找到可导入的 Host 定义（已跳过包含通配符的块）".into());
+        }
+        let (mut added, mut skipped) = (0usize, 0usize);
+        for host in parsed {
+            let duplicate = self.data.hosts.iter().any(|h| {
+                h.id == host.id || (h.name == host.name && h.host == host.host && h.port == host.port && h.username == host.username)
+            });
+            if duplicate {
+                skipped += 1;
+            } else {
+                self.add_activity("host", "导入 SSH 配置", &format!("{} · {}", host.name, host.endpoint()));
+                self.data.hosts.push(host);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.save();
+        }
+        Ok((added, skipped))
+    }
+}
+
+fn fnv1a(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// 简化版 OpenSSH Client 配置解析：支持 Host / HostName / User / Port / IdentityFile。
+/// 含通配符（*、?、!）的 Host 块会被跳过，避免把默认模板误当成主机资产。
+pub fn parse_ssh_config(text: &str, defaults: &Settings, source_label: &str) -> Vec<HostProfile> {
+    #[derive(Default)]
+    struct Block {
+        aliases: Vec<String>,
+        hostname: Option<String>,
+        user: Option<String>,
+        port: Option<u16>,
+        identity: Option<String>,
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Option<Block> = None;
+
+    fn flush(blocks: &mut Vec<Block>, current: &mut Option<Block>) {
+        if let Some(b) = current.take() {
+            if !b.aliases.is_empty() {
+                blocks.push(b);
+            }
+        }
+    }
+
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let value = parts.next().unwrap_or("").trim().trim_matches('"');
+        if value.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "host" => {
+                flush(&mut blocks, &mut current);
+                let aliases: Vec<String> = value
+                    .split_whitespace()
+                    .filter(|a| !a.contains('*') && !a.contains('?') && !a.starts_with('!'))
+                    .map(|a| a.to_string())
+                    .collect();
+                current = Some(Block { aliases, ..Default::default() });
+            }
+            "hostname" => {
+                if let Some(b) = current.as_mut() {
+                    b.hostname = Some(value.to_string());
+                }
+            }
+            "user" => {
+                if let Some(b) = current.as_mut() {
+                    b.user = Some(value.to_string());
+                }
+            }
+            "port" => {
+                if let Some(b) = current.as_mut() {
+                    if let Ok(p) = value.parse::<u16>() {
+                        if p > 0 {
+                            b.port = Some(p);
+                        }
+                    }
+                }
+            }
+            "identityfile" => {
+                if let Some(b) = current.as_mut() {
+                    if b.identity.is_none() {
+                        b.identity = Some(value.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut blocks, &mut current);
+
+    let mut out = Vec::new();
+    let now = now_ts();
+    for block in blocks {
+        for alias in block.aliases {
+            let hostname = block.hostname.clone().unwrap_or_else(|| alias.clone());
+            let username = block.user.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| defaults.default_user.clone());
+            let port = block.port.unwrap_or(defaults.default_port);
+            let id = format!(
+                "sshcfg-{:016x}",
+                fnv1a(&format!("{alias}|{username}|{hostname}|{port}"))
+            );
+            let auth = if block.identity.is_some() { AuthMethod::PrivateKey } else { AuthMethod::Password };
+            out.push(HostProfile {
+                id,
+                name: alias,
+                group: "导入".into(),
+                host: hostname,
+                port,
+                username,
+                auth,
+                password: None,
+                key_path: block.identity.clone(),
+                passphrase: None,
+                remember_secret: false,
+                tags: vec!["SSH Config".into()],
+                note: format!("从 {source_label} 导入"),
+                color: "blue".into(),
+                last_used: None,
+                created_at: now,
+            });
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn known_host_entries(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
